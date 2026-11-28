@@ -738,8 +738,9 @@ func (b *Browser) Exited() <-chan struct{} {
 	return b.processDone
 }
 
-// Signal forwards a signal to the owned Chromium process. Signal(0) is the
-// non-destructive liveness probe used by the Artemis browser circuit.
+// Signal forwards a signal to the owned Chromium process. Signal(0) probes the
+// launcher, and os.Kill stops its entire owned group, including Chromium and
+// helpers, without waiting for the graceful shutdown path.
 func (b *Browser) Signal(signal os.Signal) error {
 	if b == nil {
 		return errors.New("browser process is nil")
@@ -752,6 +753,9 @@ func (b *Browser) Signal(signal os.Signal) error {
 	b.mu.RUnlock()
 	if cmd == nil || cmd.Process == nil {
 		return errors.New("browser process is not running")
+	}
+	if signal == os.Kill {
+		return SignalProcessGroup(cmd.Process, syscall.SIGKILL)
 	}
 	return cmd.Process.Signal(signal)
 }
