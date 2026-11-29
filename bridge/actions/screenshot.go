@@ -14,6 +14,63 @@ import (
 	"github.com/Christopher-Schulze/Artemis/platform"
 )
 
+// ScreenshotAdmission encloses both native capture and pixel decoding using
+// CDP-measured geometry before an image buffer is requested.
+type ScreenshotAdmission func(ctx context.Context, width, height int, cropped bool, capture func(context.Context) error) error
+
+func (r *Runtime) screenshotWorkGeometry(ctx context.Context, clip *screenshotClip) (int, int, error) {
+	var world createIsolatedWorldResult
+	isolated := createIsolatedWorldParams{FrameID: r.page.TargetID(), WorldName: "artemis-screenshot"}
+	if err := r.page.Call(ctx, "Page.createIsolatedWorld", isolated, &world); err != nil {
+		return 0, 0, fmt.Errorf("measure screenshot geometry: %w", err)
+	}
+	if world.ExecutionContextID == 0 {
+		return 0, 0, fmt.Errorf("screenshot geometry: isolated measurement context missing")
+	}
+	// Layout metrics omit some scrollbars. The isolated window measures the
+	// actual captured viewport without accepting properties set by page code.
+	params := runtimeEvaluateParams{Expression: "({width:innerWidth,height:innerHeight,ratio:devicePixelRatio})", ContextID: world.ExecutionContextID, ReturnByValue: true}
+	var measured runtimeCallResult
+	if err := r.page.Call(ctx, "Runtime.evaluate", params, &measured); err != nil {
+		return 0, 0, fmt.Errorf("measure screenshot geometry: %w", err)
+	}
+	var pixelViewport struct {
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+		Ratio  float64 `json:"ratio"`
+	}
+	if err := measured.valueInto(&pixelViewport); err != nil || pixelViewport.Width <= 0 || pixelViewport.Height <= 0 || pixelViewport.Ratio <= 0 {
+		return 0, 0, fmt.Errorf("screenshot requires native viewport geometry and density")
+	}
+	width, height := pixelViewport.Width*pixelViewport.Ratio, pixelViewport.Height*pixelViewport.Ratio
+	if clip != nil {
+		scale := pixelViewport.Ratio * clip.Scale
+		width, height = clip.Width*scale, clip.Height*scale
+	} else {
+		// The existing whole-page route captures beyond the viewport. Admit
+		// its native content extent as well as the viewport and its scrollbars.
+		var metrics struct {
+			Content struct {
+				Width  float64 `json:"width"`
+				Height float64 `json:"height"`
+			} `json:"cssContentSize"`
+		}
+		if err := r.page.Call(ctx, "Page.getLayoutMetrics", emptyParams{}, &metrics); err != nil {
+			return 0, 0, fmt.Errorf("measure whole-page screenshot content: %w", err)
+		}
+		if metrics.Content.Width <= 0 || metrics.Content.Height <= 0 {
+			return 0, 0, fmt.Errorf("screenshot requires native whole-page content geometry")
+		}
+		width = max(width, metrics.Content.Width*pixelViewport.Ratio)
+		height = max(height, metrics.Content.Height*pixelViewport.Ratio)
+	}
+	width, height = math.Ceil(width), math.Ceil(height)
+	if width < 1 || height < 1 || math.IsNaN(width*height) || width*height > bridge.JPEGPixelsLimit {
+		return 0, 0, fmt.Errorf("screenshot exceeds bounded pixel geometry")
+	}
+	return int(width), int(height), nil
+}
+
 func screenshotParameters(q Request) captureScreenshotParams {
 	format := q.Format
 	if format == "" {

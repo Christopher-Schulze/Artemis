@@ -189,6 +189,7 @@ type Runtime struct {
 	inputMemory    bridge.ScreenshotMemoryAdmission
 	imageMetrics   func(bridge.ImageMetricEvent)
 	imageCPU       func(context.Context) (bridge.ImageCPUConfig, error)
+	screenshotWork ScreenshotAdmission
 	pointerMu      sync.Mutex
 	pointerAt      input.MousePoint
 	// stopRecycler ends the tab recycling supervisor; Close runs it once.
@@ -208,10 +209,11 @@ type RuntimeConfig struct {
 	DefaultTimeout time.Duration
 	// PolicyEngine authorizes actual native target realms before each effect.
 	// Managed callers provide it; low-level callers own their authorization.
-	PolicyEngine bridge.PolicyEngine
-	InputMemory  bridge.ScreenshotMemoryAdmission
-	ImageMetrics func(bridge.ImageMetricEvent)
-	ImageCPU     func(context.Context) (bridge.ImageCPUConfig, error)
+	PolicyEngine   bridge.PolicyEngine
+	InputMemory    bridge.ScreenshotMemoryAdmission
+	ImageMetrics   func(bridge.ImageMetricEvent)
+	ImageCPU       func(context.Context) (bridge.ImageCPUConfig, error)
+	ScreenshotWork ScreenshotAdmission
 	// TabRecycle tunes idle and memory-pressure recycling of the tabs this
 	// runtime opens; zero fields take the spec defaults.
 	TabRecycle artemistabs.RecyclePolicy
@@ -249,9 +251,10 @@ func NewRuntimeWithConfig(page *bridge.Page, observer *bridgeobserve.Collector, 
 		page: page, observer: observer, policy: policy, policyHook: policyHook, now: time.Now, defaultTimeout: defaultTimeout,
 		navigator: cdpops.NewNavigator(caller), pointer: cdpops.NewPointerDispatcher(caller), userID: config.UserID,
 		tabs: artemistabs.NewTabRegistry(source), downloads: config.Downloads, formIntents: formIntents,
-		inputMemory:  config.InputMemory,
-		imageMetrics: config.ImageMetrics,
-		imageCPU:     config.ImageCPU,
+		inputMemory:    config.InputMemory,
+		imageMetrics:   config.ImageMetrics,
+		imageCPU:       config.ImageCPU,
+		screenshotWork: config.ScreenshotWork,
 	}
 	if !config.DisableTabRecycle {
 		recycleCtx, cancel := context.WithCancel(context.Background())
@@ -1286,6 +1289,32 @@ func (r *Runtime) screenshot(ctx context.Context, q Request, e Evidence) Outcome
 		}
 		params.Clip, e = clip, resolved.Evidence
 	}
+	if r.screenshotWork != nil {
+		width, height, err := r.screenshotWorkGeometry(ctx, params.Clip)
+		if err != nil {
+			return failedNow(e, classifyContext(ctx, FailureValidation), err.Error())
+		}
+		var outcome Outcome
+		err = r.screenshotWork(ctx, width, height, params.Clip != nil, func(workCtx context.Context) error {
+			outcome = r.captureScreenshot(workCtx, q, params, e)
+			if !outcome.Success {
+				return errors.New(outcome.Error)
+			}
+			if outcome.Width > width || outcome.Height > height {
+				outcome = failedNow(outcome.Evidence, FailurePostcondition, fmt.Sprintf("screenshot %dx%d exceeded admitted %dx%d pixel geometry", outcome.Width, outcome.Height, width, height))
+				return errors.New(outcome.Error)
+			}
+			return nil
+		})
+		if err != nil && outcome.Error == "" {
+			return screenshotImageFailure(ctx, e, &bridge.ImageAdmissionError{Cause: err})
+		}
+		return outcome
+	}
+	return r.captureScreenshot(ctx, q, params, e)
+}
+
+func (r *Runtime) captureScreenshot(ctx context.Context, q Request, params captureScreenshotParams, e Evidence) Outcome {
 	var result dataResult
 	bridge.ImageOperationFromContext(ctx).CaptureAttempt()
 	if err := r.page.Call(ctx, "Page.captureScreenshot", params, &result); err != nil {
