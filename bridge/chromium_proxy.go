@@ -59,8 +59,9 @@ func newChromiumPolicyProxy(ctx context.Context, policy *network.Policy) (*chrom
 	}
 	proxy.server = &http.Server{
 		Handler: proxy, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return lifetime },
-		ErrorLog:    log.New(io.Discard, "", 0),
+		MaxHeaderBytes: strictHeaderCap,
+		BaseContext:    func(net.Listener) context.Context { return lifetime },
+		ErrorLog:       log.New(io.Discard, "", 0),
 	}
 	proxy.reverse = proxy.newReverseProxy()
 	go proxy.serve()
@@ -168,7 +169,7 @@ func copyTunnel(client, upstream net.Conn) {
 }
 
 func (p *chromiumPolicyProxy) serve() {
-	err := p.server.Serve(p.listener)
+	err := p.server.Serve(strictHeaderListener{Listener: p.listener})
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		p.serveErr = fmt.Errorf("chromium policy proxy: serve: %w", err)
 	}
