@@ -181,8 +181,6 @@ type Runtime struct {
 	tabs           *artemistabs.TabRegistry
 	userID         string
 	downloads      *artemisdownload.DownloadManager
-	downloadOnce   sync.Once
-	downloadErr    error
 	formIntents    *formactions.FormIntentRuntime
 	jpegOnce       sync.Once
 	jpegPipeline   *bridge.JPEGPipeline
@@ -1227,22 +1225,10 @@ func (r *Runtime) download(ctx context.Context, n bridgeobserve.Node, q Request,
 }
 
 func (r *Runtime) downloadManager() (*artemisdownload.DownloadManager, error) {
-	r.downloadOnce.Do(func() {
-		if r.downloads != nil {
-			return
-		}
-		policy, err := r.page.NetworkPolicy()
-		if err != nil {
-			r.downloadErr = err
-			return
-		}
-		sessionID := r.page.BrowserContextID()
-		if sessionID == "" {
-			sessionID = "default-" + r.page.TargetID()
-		}
-		r.downloads, r.downloadErr = artemisdownload.NewDownloadManager(artemisdownload.DownloadConfig{SessionID: sessionID, Policy: policy})
-	})
-	return r.downloads, r.downloadErr
+	if r == nil || r.downloads == nil {
+		return nil, errors.New("actions runtime: download manager required")
+	}
+	return r.downloads, nil
 }
 
 func (r *Runtime) cancelDownload(guid string) error {
