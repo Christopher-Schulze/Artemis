@@ -219,6 +219,9 @@ func (s *BrowserStage) AdoptContext(ctx context.Context, filename, declaredType 
 	}
 	s.manager.mu.Lock()
 	defer s.manager.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, targetStatErr := os.Lstat(target); targetStatErr == nil {
 		return nil, errors.New("download target already exists")
 	} else if !errors.Is(targetStatErr, os.ErrNotExist) {
@@ -230,6 +233,9 @@ func (s *BrowserStage) AdoptContext(ctx context.Context, filename, declaredType 
 	download, err := s.manager.adoptLocked(ctx, target, declaredType)
 	if err != nil {
 		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, removeCommittedDownload(target))
 	}
 	if err := os.Remove(source); err != nil {
 		finalizeErr := fmt.Errorf("download stage finalize: %w", err)
@@ -244,6 +250,9 @@ func (s *BrowserStage) AdoptContext(ctx context.Context, filename, declaredType 
 			return nil, errors.Join(fmt.Errorf("download stage sync: %w", err), fmt.Errorf("download stage rollback: %w", cleanupErr))
 		}
 		return nil, fmt.Errorf("download stage sync: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, removeCommittedDownload(target))
 	}
 	return download, nil
 }
@@ -340,6 +349,9 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	mimeType := sniffContentType(content, declaredType)
 	if validateErr := m.validateLocked(int64(len(content)), mimeType, ""); validateErr != nil {
 		return nil, validateErr
@@ -364,6 +376,9 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 				resultErr = errors.Join(resultErr, fmt.Errorf("download reservation release: %w", releaseErr))
 			}
 		}()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	temporary, err := os.CreateTemp(m.dir, ".artemis-download-*.partial")
 	if err != nil {
@@ -404,6 +419,9 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 		return nil, fmt.Errorf("download close: %w", err)
 	}
 	temporaryClosed = true
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.Link(temporaryPath, target); err != nil {
 		return nil, fmt.Errorf("download commit: %w", err)
 	}
@@ -414,6 +432,9 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	temporaryPath = ""
 	if err := syncDownloadDirectory(m.dir); err != nil {
 		return nil, fmt.Errorf("download directory sync: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	committed = true
 	return &Download{Path: target, Filename: filepath.Base(target), MIME: mimeType, Size: int64(len(content)), SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
@@ -457,6 +478,9 @@ func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType 
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	info, err := os.Lstat(target)
 	if err != nil {
 		return nil, fmt.Errorf("download inspect: %w", err)
@@ -472,13 +496,7 @@ func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType 
 		if closeErr := file.Close(); closeErr != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("download close: %w", closeErr))
 			accepted = false
-		}
-		if accepted {
-			return
-		}
-		download = nil
-		if cleanupErr := removeCommittedDownload(target); cleanupErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("download cleanup rejected target: %w", cleanupErr))
+			download = nil
 		}
 	}()
 	prefix := make([]byte, sniffBytes)
@@ -520,11 +538,17 @@ func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType 
 			}
 		}()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	accepted = true
 	return &Download{Path: target, Filename: filepath.Base(target), MIME: mimeType, Size: info.Size(), SHA256: hashHex}, nil
 }
 
 func (m *DownloadManager) admit(ctx context.Context, size int64, target, hash string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	if m.reservation == nil {
 		if m.requireReservation {
 			return "", false, errors.New("download storage reservation authority unavailable")

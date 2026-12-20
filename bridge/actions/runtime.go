@@ -1210,9 +1210,9 @@ func (r *Runtime) download(ctx context.Context, n bridgeobserve.Node, q Request,
 					e.Postcondition = Postcondition{Type: "download_complete", Expected: ">0 bytes", Actual: int64(0), Passed: false}
 					return failedNow(e, FailurePostcondition, "download completed with 0 bytes")
 				}
-				download, err := stage.Adopt(filename, "")
+				download, err := stage.AdoptContext(ctx, filename, "")
 				if err != nil {
-					return failedNow(e, FailurePolicy, err.Error())
+					return failedNow(e, classifyContext(ctx, FailurePolicy), err.Error())
 				}
 				e.Postcondition = Postcondition{Type: "download_complete", Expected: ">0 bytes", Actual: download.Size, Passed: download.Size > 0}
 				return Outcome{Success: true, Download: &Download{Path: download.Path, Filename: download.Filename, MIME: download.MIME, Size: download.Size, SHA256: download.SHA256}, Evidence: e}
