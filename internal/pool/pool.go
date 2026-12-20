@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 )
 
+const initialCapacity = 64 << 10
+
 // MaxRetainedBytes bounds the capacity a returned buffer may keep.
 const MaxRetainedBytes = 4 << 20
 
@@ -23,7 +25,7 @@ type Buffer struct {
 }
 
 var bufferPool = sync.Pool{
-	New: func() any { return &Buffer{} },
+	New: func() any { return &Buffer{data: make([]byte, 0, initialCapacity)} },
 }
 
 // GetBuffer returns an empty buffer, reusing retained capacity when present.
@@ -31,8 +33,8 @@ func GetBuffer() *Buffer {
 	return bufferPool.Get().(*Buffer)
 }
 
-// PutBuffer clears b and returns it to the pool unless it exceeds
-// MaxRetainedBytes. b must not be used afterwards.
+// PutBuffer discards oversized buffers and wipes the rest. Only buffers
+// with at least the initial capacity are reused. Do not use b afterwards.
 func PutBuffer(b *Buffer) {
 	if b == nil {
 		return
@@ -41,10 +43,12 @@ func PutBuffer(b *Buffer) {
 		return
 	}
 	b.Wipe()
-	bufferPool.Put(b)
+	if cap(b.data) >= initialCapacity {
+		bufferPool.Put(b)
+	}
 }
 
-// Wipe zeroes the whole backing array and empties the buffer, for owners
+// Wipe zeroes all written bytes and empties the buffer, for owners
 // that retain a Buffer outside the pool.
 func (b *Buffer) Wipe() {
 	b.mark()

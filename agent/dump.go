@@ -34,11 +34,9 @@ func Text(d *webapi.Document) string {
 		return ""
 	}
 	b := pool.GetBuffer()
+	defer pool.PutBuffer(b)
 	collectVisibleText(d.RawRoot(), b)
-	// String copies, so the result never aliases the pooled buffer.
-	s := b.String()
-	pool.PutBuffer(b)
-	return collapseWhitespace(s)
+	return collapseWhitespace(b.String())
 }
 
 var blockElements = map[string]bool{

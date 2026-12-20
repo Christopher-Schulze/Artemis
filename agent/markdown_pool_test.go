@@ -10,6 +10,26 @@ import (
 	"github.com/Christopher-Schulze/Artemis/webapi"
 )
 
+func TestMarkdownBufferCapacityAndHeadingReuse(t *testing.T) {
+	mc := acquireMDConverter("https://example.com/doc/")
+	defer releaseMDConverter(mc)
+	if mc.b.Len() != 0 || mc.b.Cap() < 64<<10 {
+		t.Fatalf("converter length=%d capacity=%d", mc.b.Len(), mc.b.Cap())
+	}
+	page := strings.Repeat("x", 64<<10)
+	d, err := parser.ParseHTML(strings.NewReader(`<h1><a href="next">Title</a></h1><p>`+page+`</p>`), mc.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := Markdown(d)
+	if Text(d) != "Title "+page || !strings.Contains(HTML(d), "<p>"+page+"</p>") {
+		t.Fatal("dump truncated across initial capacity")
+	}
+	if md != "# [Title](https://example.com/doc/next)\n\n"+page {
+		t.Fatalf("heading link or overflow lost: %.72q (length %d)", md, len(md))
+	}
+}
+
 // TestMarkdownPoolConcurrent verifies the mdConverterPool and builderPool
 // are race-free under concurrent Markdown() calls. Each goroutine builds
 // a distinct document and checks the output contains expected text.

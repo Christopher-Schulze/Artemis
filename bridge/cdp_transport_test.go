@@ -18,6 +18,38 @@ import (
 	"github.com/coder/websocket"
 )
 
+func TestCDPTransportEncodingFailureReleasesCall(t *testing.T) {
+	endpoint := cdpTestServer(t, func(ctx context.Context, conn *websocket.Conn) error {
+		_, payload, err := conn.Read(ctx)
+		if err != nil {
+			return err
+		}
+		var command struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+			Params string `json:"params"`
+		}
+		if err := json.Unmarshal(payload, &command); err != nil {
+			return err
+		}
+		if command.Method != "valid" || command.Params != "short" || payload[len(payload)-1] != '}' {
+			return fmt.Errorf("unexpected command frame %q", payload)
+		}
+		return writeCDPMessage(ctx, conn, map[string]any{"id": command.ID, "result": true})
+	})
+	transport := dialTestTransport(t, endpoint, CDPTransportConfig{MaxPendingCalls: 1})
+	defer closeTestCDPTransport(t, transport)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := transport.Call(ctx, "invalid", make(chan int), nil); !IsCDPError(err, CDPErrorInvalidConfig) {
+		t.Fatalf("encoding error=%v", err)
+	}
+	var result bool
+	if err := transport.Call(ctx, "valid", "short", &result); err != nil || !result {
+		t.Fatalf("next call result=%v err=%v", result, err)
+	}
+}
+
 func TestCDPTransportCorrelatesConcurrentResponses(t *testing.T) {
 	endpoint := cdpTestServer(t, func(ctx context.Context, conn *websocket.Conn) error {
 		first, err := readCDPCommand(ctx, conn)

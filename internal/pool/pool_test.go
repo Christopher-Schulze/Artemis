@@ -5,6 +5,38 @@ import (
 	"testing"
 )
 
+func TestColdBufferGrowsOnlyOnOverflow(t *testing.T) {
+	const limit = 64 << 10
+	b := bufferPool.New().(*Buffer)
+	if b.Len() != 0 || b.Cap() != limit {
+		t.Fatalf("cold length=%d capacity=%d", b.Len(), b.Cap())
+	}
+	start := &b.Bytes()[:1][0]
+	b.Grow(limit)
+	payload := strings.Repeat("x", limit)
+	if n, err := b.WriteString(payload); err != nil || n != limit || &b.Bytes()[0] != start || b.Cap() != limit {
+		t.Fatalf("exact fit wrote %d bytes with capacity %d: %v", n, b.Cap(), err)
+	}
+	if n, err := b.WriteRune('ö'); err != nil || n != 2 || b.Cap() <= limit || b.String() != payload+"ö" {
+		t.Fatalf("overflow wrote %d bytes with capacity %d: %v", n, b.Cap(), err)
+	}
+	long := b.Bytes()
+	b.Reset()
+	if err := b.WriteByte('y'); err != nil {
+		t.Fatal(err)
+	}
+	result := b.String()
+	b.Wipe()
+	if result != "y" || b.Len() != 0 || b.Cap() != cap(long) {
+		t.Fatal("wipe changed copied output or lost storage")
+	}
+	for i, v := range long {
+		if v != 0 {
+			t.Fatalf("retained prior content at byte %d", i)
+		}
+	}
+}
+
 func TestBufferKeepsCapacityAndNeverAliasesOutput(t *testing.T) {
 	var b Buffer
 	b.WriteString("hello ")
@@ -57,13 +89,17 @@ func TestPooledDumpCycleAllocatesOnlyTheResultCopy(t *testing.T) {
 	warm := GetBuffer()
 	warm.WriteString(payload)
 	PutBuffer(warm)
+	var result string
 	allocations := testing.AllocsPerRun(200, func() {
 		b := GetBuffer()
 		b.WriteString(payload)
-		_ = b.String()
+		result = b.String()
 		PutBuffer(b)
 	})
-	if allocations > 1.05 {
+	if result != payload {
+		t.Fatal("copied output changed after release")
+	}
+	if allocations < 1 || allocations > 1.05 {
 		t.Fatalf("pooled cycle allocates %.2f times per run; growth storage was not reused", allocations)
 	}
 }

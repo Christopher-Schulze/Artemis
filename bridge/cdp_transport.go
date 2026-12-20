@@ -241,23 +241,8 @@ func (t *CDPTransport) CallSession(ctx context.Context, sessionID, method string
 		return err
 	}
 	defer t.release(id)
-	// Encode buffers come from the canonical bounded pool and are wiped on
-	// return: commands may carry typed text. The write is synchronous, so
-	// the payload never outlives the buffer.
-	buf := pool.GetBuffer()
-	if err := json.NewEncoder(buf).Encode(cdpCommand{ID: id, Method: method, Params: params, SessionID: sessionID}); err != nil {
-		pool.PutBuffer(buf)
-		return &CDPError{Code: CDPErrorInvalidConfig, Op: "marshal command", Err: err}
-	}
-	// Encoder writes a trailing newline; CDP frames tolerate it, trim anyway
-	// so payloads stay byte-identical to the previous Marshal output.
-	payload := buf.Bytes()
-	if n := len(payload); n > 0 && payload[n-1] == '\n' {
-		payload = payload[:n-1]
-	}
-	err := t.write(ctx, payload)
-	pool.PutBuffer(buf)
-	if err != nil {
+	command := cdpCommand{ID: id, Method: method, Params: params, SessionID: sessionID}
+	if err := t.writeCommand(ctx, command); err != nil {
 		return err
 	}
 	select {
@@ -296,6 +281,20 @@ func (t *CDPTransport) release(id int64) {
 	t.mu.Lock()
 	delete(t.pending, id)
 	t.mu.Unlock()
+}
+
+// Release command bytes after the synchronous write, before waiting for a reply.
+func (t *CDPTransport) writeCommand(ctx context.Context, command cdpCommand) error {
+	buf := pool.GetBuffer()
+	defer pool.PutBuffer(buf)
+	if err := json.NewEncoder(buf).Encode(command); err != nil {
+		return &CDPError{Code: CDPErrorInvalidConfig, Op: "marshal command", Err: err}
+	}
+	payload := buf.Bytes()
+	if n := len(payload); n > 0 && payload[n-1] == '\n' {
+		payload = payload[:n-1]
+	}
+	return t.write(ctx, payload)
 }
 
 func (t *CDPTransport) write(ctx context.Context, payload []byte) error {

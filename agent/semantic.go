@@ -216,10 +216,9 @@ func top(stack []*SemanticNode) *SemanticNode {
 
 func rawText(n *html.Node) string {
 	b := pool.GetBuffer()
+	defer pool.PutBuffer(b)
 	collectRawText(n, b)
-	text := b.String()
-	pool.PutBuffer(b)
-	return text
+	return b.String()
 }
 
 // SemanticString renders a SemanticTree as an indented Markdown-ish view

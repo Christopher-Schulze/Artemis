@@ -43,20 +43,19 @@ func acquireMDConverterInner(parent *mdConverter) *mdConverter {
 }
 
 func acquireReset(mc *mdConverter) *mdConverter {
-	mc.b.Reset()
+	mc.b = pool.GetBuffer()
 	mc.listKind = mc.listKind[:0]
 	mc.olIndex = mc.olIndex[:0]
 	mc.inPre = false
 	return mc
 }
 
-// releaseMDConverter wipes the converter's page text and returns it to the
-// pool; converters grown beyond pool.MaxRetainedBytes are dropped.
+// Release the page text separately so a large dump cannot pin its storage.
 func releaseMDConverter(mc *mdConverter) {
-	if mc.b.Cap() > pool.MaxRetainedBytes {
-		return
-	}
-	mc.b.Wipe()
+	pool.PutBuffer(mc.b)
+	mc.b = nil
+	mc.base = ""
+	mc.baseURL = nil
 	mdConverterPool.Put(mc)
 }
 
@@ -70,12 +69,9 @@ func Markdown(d *webapi.Document) string {
 	}
 	body := bodyOrRoot(d.RawRoot())
 	mc := acquireMDConverter(d.URL())
+	defer releaseMDConverter(mc)
 	mc.walk(body)
-	// Clone before the converter re-enters the pool: TrimSpace slices the
-	// pooled buffer and the returned string must outlive reuse.
-	result := strings.TrimSpace(mc.b.String())
-	releaseMDConverter(mc)
-	return result
+	return strings.TrimSpace(mc.b.String())
 }
 
 func bodyOrRoot(n *html.Node) *html.Node {
@@ -92,7 +88,7 @@ func bodyOrRoot(n *html.Node) *html.Node {
 }
 
 type mdConverter struct {
-	b        pool.Buffer
+	b        *pool.Buffer
 	base     string
 	baseURL  *url.URL
 	listKind []byte
@@ -202,8 +198,8 @@ func (m *mdConverter) heading(n *html.Node, level int) {
 	m.ensureBlankLine()
 	m.b.WriteString(strings.Repeat("#", level))
 	m.b.WriteByte(' ')
-	var inner mdConverter
-	inner.base = m.base
+	inner := acquireMDConverterInner(m)
+	defer releaseMDConverter(inner)
 	inner.walkChildren(n)
 	m.b.Write(bytes.TrimSpace(inner.b.Bytes()))
 	m.b.WriteString("\n\n")
@@ -233,9 +229,9 @@ func (m *mdConverter) link(n *html.Node) {
 	}
 	href = m.resolveURL(href)
 	inner := acquireMDConverterInner(m)
+	defer releaseMDConverter(inner)
 	inner.walkChildren(n)
 	text := strings.TrimSpace(inner.b.String())
-	releaseMDConverter(inner)
 	if text == "" {
 		text = href
 	}
@@ -285,9 +281,9 @@ func (m *mdConverter) codeBlock(n *html.Node) {
 	m.ensureBlankLine()
 	m.b.WriteString("```\n")
 	buf := pool.GetBuffer()
+	defer pool.PutBuffer(buf)
 	collectRawText(n, buf)
 	m.b.Write(bytes.TrimRight(buf.Bytes(), "\n"))
-	pool.PutBuffer(buf)
 	m.b.WriteString("\n```\n\n")
 }
 
@@ -322,12 +318,7 @@ func (m *mdConverter) list(n *html.Node, kind byte) {
 			m.b.WriteString(strconv.Itoa(m.olIndex[depth]))
 			m.b.WriteString(". ")
 		}
-		inner := acquireMDConverterInner(m)
-		inner.listKind = append(inner.listKind, m.listKind...)
-		inner.olIndex = append(inner.olIndex, m.olIndex...)
-		inner.walkChildren(c)
-		text := strings.ReplaceAll(strings.TrimSpace(inner.b.String()), "\n", "\n"+indent+"  ")
-		releaseMDConverter(inner)
+		text := strings.ReplaceAll(m.listItemText(c), "\n", "\n"+indent+"  ")
 		m.b.WriteString(text)
 		m.b.WriteByte('\n')
 	}
@@ -336,12 +327,21 @@ func (m *mdConverter) list(n *html.Node, kind byte) {
 	m.b.WriteByte('\n')
 }
 
+func (m *mdConverter) listItemText(n *html.Node) string {
+	inner := acquireMDConverterInner(m)
+	defer releaseMDConverter(inner)
+	inner.listKind = append(inner.listKind, m.listKind...)
+	inner.olIndex = append(inner.olIndex, m.olIndex...)
+	inner.walkChildren(n)
+	return strings.TrimSpace(inner.b.String())
+}
+
 func (m *mdConverter) blockquote(n *html.Node) {
 	m.ensureBlankLine()
 	inner := acquireMDConverterInner(m)
+	defer releaseMDConverter(inner)
 	inner.walkChildren(n)
 	text := strings.TrimRight(inner.b.String(), "\n")
-	releaseMDConverter(inner)
 	if text == "" {
 		return
 	}
@@ -396,10 +396,7 @@ func tableRows(n *html.Node) [][]string {
 			var cells []string
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
 				if c.Type == html.ElementNode && (c.Data == "td" || c.Data == "th") {
-					b := pool.GetBuffer()
-					collectRawText(c, b)
-					cells = append(cells, strings.TrimSpace(collapseInline(b.String())))
-					pool.PutBuffer(b)
+					cells = append(cells, strings.TrimSpace(collapseInline(rawText(c))))
 				}
 			}
 			if len(cells) > 0 {
@@ -433,6 +430,7 @@ func collapseInline(s string) string {
 		return s
 	}
 	b := pool.GetBuffer()
+	defer pool.PutBuffer(b)
 	b.Grow(len(s))
 	prevSpace := false
 	for i := 0; i < len(s); i++ {
@@ -447,9 +445,7 @@ func collapseInline(s string) string {
 		b.WriteByte(c)
 		prevSpace = false
 	}
-	result := b.String()
-	pool.PutBuffer(b)
-	return result
+	return b.String()
 }
 
 // needsInlineCollapse reports whether collapseInline would change s: any tab/CR/LF,
