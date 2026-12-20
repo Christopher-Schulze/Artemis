@@ -341,6 +341,12 @@ func (m *DownloadManager) Store(filename, declaredType string, content []byte) (
 
 // StoreContext is the cancellation-aware download publication path.
 func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredType string, content []byte) (download *Download, resultErr error) {
+	return m.StoreAndPublish(ctx, filename, declaredType, content, nil)
+}
+
+// StoreAndPublish runs publication after releasing the reservation and manager
+// lock. Only the original committed file can be rolled back or receive a receipt.
+func (m *DownloadManager) StoreAndPublish(ctx context.Context, filename, declaredType string, content []byte, publish func() error) (download *Download, resultErr error) {
 	if m == nil {
 		return nil, errors.New("download manager unavailable")
 	}
@@ -350,6 +356,18 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	target, err := m.ResolveTarget(filename)
 	if err != nil {
 		return nil, err
+	}
+	var linked os.FileInfo
+	if publish != nil {
+		defer func() {
+			if resultErr == nil {
+				err := ctx.Err()
+				if err == nil {
+					err = publish()
+				}
+				download, resultErr = finishDownload(ctx, target, linked, download, err)
+			}
+		}()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -371,7 +389,6 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	if err != nil {
 		return nil, err
 	}
-	var linked os.FileInfo
 	defer func() {
 		if linked != nil {
 			download, resultErr = finishDownload(ctx, target, linked, download, resultErr)

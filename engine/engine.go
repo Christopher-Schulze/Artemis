@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -261,14 +259,7 @@ func (e *Engine) Download(ctx context.Context, rawURL, filename string) (*Downlo
 	if err != nil {
 		return nil, err
 	}
-	download, err := manager.StoreContext(ctx, filename, resp.Headers.Get("Content-Type"), resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.publishDownload(ctx, sessionID, filename, resp.Headers.Get("Content-Type"), resp.Body, download.Path); err != nil {
-		return nil, err
-	}
-	return e.recordDownload(sessionID, manager, download)
+	return e.storeDownload(ctx, manager, sessionID, filename, resp.Headers.Get("Content-Type"), resp.Body)
 }
 
 // Fetch performs an HTTP request on rawURL and returns a Page. The page
@@ -456,16 +447,9 @@ func (e *Engine) storePageDownload(sessionID, filename, contentType string, cont
 	if err != nil {
 		return nil, err
 	}
-	download, err := manager.Store(filename, contentType, content)
-	if err != nil {
-		return nil, err
-	}
 	publishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := e.publishDownload(publishCtx, sessionID, filename, contentType, content, download.Path); err != nil {
-		return nil, err
-	}
-	return e.recordDownload(sessionID, manager, download)
+	return e.storeDownload(publishCtx, manager, sessionID, filename, contentType, content)
 }
 
 // SetDownloadIngress updates the embedding application's governed download
@@ -480,46 +464,28 @@ func (e *Engine) SetDownloadIngress(ingress DownloadIngress, required bool) {
 	e.ingressMu.Unlock()
 }
 
-func (e *Engine) publishDownload(ctx context.Context, sessionID, filename, contentType string, content []byte, path string) error {
-	if e == nil {
-		return errors.New("engine: download ingress unavailable")
-	}
-	e.ingressMu.RLock()
-	ingress := e.ingress
-	required := e.requireIngress
-	e.ingressMu.RUnlock()
-	if ingress == nil {
-		if required {
-			removeErr := removeDownloadFile(path)
-			return errors.Join(errors.New("engine: governed download ingress unavailable"), removeErr)
+func (e *Engine) storeDownload(ctx context.Context, manager *artemisdownload.DownloadManager, sessionID, filename, contentType string, content []byte) (*Download, error) {
+	return manager.StoreAndPublish(ctx, filename, contentType, content, func() error {
+		e.ingressMu.RLock()
+		ingress, required := e.ingress, e.requireIngress
+		e.ingressMu.RUnlock()
+		if ingress == nil && required {
+			return errors.New("engine: governed download ingress unavailable")
 		}
-		return nil
-	}
-	if err := ingress.PublishDownload(ctx, sessionID, filename, contentType, append([]byte(nil), content...)); err != nil {
-		removeErr := removeDownloadFile(path)
-		return errors.Join(fmt.Errorf("engine: publish download: %w", err), removeErr)
-	}
-	return nil
-}
-
-func removeDownloadFile(path string) (returnErr error) {
-	if err := os.Remove(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+		if ingress != nil {
+			if err := ingress.PublishDownload(ctx, sessionID, filename, contentType, append([]byte(nil), content...)); err != nil {
+				return fmt.Errorf("engine: publish download: %w", err)
+			}
 		}
-		return fmt.Errorf("engine: remove committed download: %w", err)
-	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return fmt.Errorf("engine: open download directory after removal: %w", err)
-	}
-	if err := directory.Sync(); err != nil {
-		returnErr = fmt.Errorf("engine: sync download directory after removal: %w", err)
-	}
-	if err := directory.Close(); err != nil {
-		returnErr = errors.Join(returnErr, fmt.Errorf("engine: close download directory after removal: %w", err))
-	}
-	return returnErr
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		usage, err := manager.DiskUsage()
+		if err != nil {
+			return fmt.Errorf("engine: measure download disk usage: %w", err)
+		}
+		return e.session.setDiskUsage(sessionID, usage)
+	})
 }
 
 // ReleaseSession forgets cookies, origin storage, download synchronization,
@@ -535,19 +501,6 @@ func (e *Engine) ReleaseSession(sessionID string) error {
 	delete(e.downloads, sessionID)
 	e.downloadMu.Unlock()
 	return nil
-}
-
-func (e *Engine) recordDownload(sessionID string, manager *artemisdownload.DownloadManager, download *Download) (*Download, error) {
-	usage, err := manager.DiskUsage()
-	if err != nil {
-		removeErr := removeDownloadFile(download.Path)
-		return nil, errors.Join(fmt.Errorf("engine: measure download disk usage: %w", err), removeErr)
-	}
-	if err := e.session.setDiskUsage(sessionID, usage); err != nil {
-		removeErr := removeDownloadFile(download.Path)
-		return nil, errors.Join(err, removeErr)
-	}
-	return download, nil
 }
 
 // Submit performs a form submission via the engine's HTTP client and
