@@ -201,7 +201,13 @@ func (m *ProfileManager) Create(p *BrowserProfile) error {
 		return fmt.Errorf("profile manager: %s already exists", p.Name)
 	}
 	// Ensure data dir exists for profile isolation.
+	dataDirCreated := false
 	if p.DataDir != "" {
+		if _, statErr := os.Lstat(p.DataDir); errors.Is(statErr, os.ErrNotExist) {
+			dataDirCreated = true
+		} else if statErr != nil {
+			return fmt.Errorf("profile manager: inspect data dir: %w", statErr)
+		}
 		if err := os.MkdirAll(p.DataDir, 0o700); err != nil {
 			return fmt.Errorf("profile manager: mkdir data dir: %w", err)
 		}
@@ -209,6 +215,11 @@ func (m *ProfileManager) Create(p *BrowserProfile) error {
 	m.profiles[p.Name] = cloneProfile(p)
 	if err := m.persistLocked(); err != nil {
 		delete(m.profiles, p.Name)
+		if dataDirCreated {
+			if cleanupErr := os.Remove(p.DataDir); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+				return errors.Join(err, fmt.Errorf("profile manager: cleanup data dir: %w", cleanupErr))
+			}
+		}
 		return err
 	}
 	return nil

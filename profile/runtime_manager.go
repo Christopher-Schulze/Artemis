@@ -205,6 +205,12 @@ func (m *RuntimeManager) Open(ctx context.Context, request OpenSessionRequest) (
 	if err := ensureContained(m.root, dataDir); err != nil {
 		return nil, errors.Join(err, m.unlockProfile(request.ProfileID))
 	}
+	dataDirCreated := false
+	if _, statErr := os.Lstat(dataDir); errors.Is(statErr, os.ErrNotExist) {
+		dataDirCreated = true
+	} else if statErr != nil {
+		return nil, errors.Join(fmt.Errorf("profile runtime open: inspect data dir: %w", statErr), m.unlockProfile(request.ProfileID))
+	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, errors.Join(fmt.Errorf("profile runtime open: data dir: %w", err), m.unlockProfile(request.ProfileID))
 	}
@@ -213,7 +219,13 @@ func (m *RuntimeManager) Open(ctx context.Context, request OpenSessionRequest) (
 	m.sessions[s.ID] = s
 	if err := m.persistLocked(); err != nil {
 		delete(m.sessions, s.ID)
-		return nil, errors.Join(err, m.unlockProfile(request.ProfileID))
+		var cleanupErr error
+		if dataDirCreated {
+			if removeErr := os.Remove(dataDir); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				cleanupErr = fmt.Errorf("profile runtime open: cleanup data dir: %w", removeErr)
+			}
+		}
+		return nil, errors.Join(err, cleanupErr, m.unlockProfile(request.ProfileID))
 	}
 	return cloneSession(s), nil
 }
