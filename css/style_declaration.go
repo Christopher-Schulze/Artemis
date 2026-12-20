@@ -102,13 +102,6 @@ func cssInlineDeclarations(declaration Declaration) ([]Declaration, error) {
 				return nil, err
 			}
 			current.tokens = tokens
-			if current.Shorthand == "background" && current.Property != "background-color" && cssWideKeyword(current.tokens) == "" {
-				initial, diagnostic := tokenizeCSS("initial")
-				if diagnostic != nil {
-					return nil, diagnostic
-				}
-				current.tokens = initial
-			}
 		}
 		value, err := cssSpecifiedValue(current.Property, current.tokens)
 		if err != nil {
