@@ -241,7 +241,12 @@ func (a *BrowserAPI) handleSessions(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 				return
 			}
-			request.DataDir = profile.DataDir
+			if request.Class != ProfileEphemeral {
+				request.DataDir = profile.DataDir
+			}
+		} else if request.DataDir != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session directory is assigned by the runtime"})
+			return
 		}
 		session, err := a.Runtime.Open(r.Context(), request)
 		if err != nil {

@@ -75,6 +75,7 @@ type DownloadRecord struct {
 }
 
 type RuntimeSession struct {
+	directory    profileDirectory
 	ID           SessionID           `json:"id"`
 	ProfileID    ProfileID           `json:"profile_id"`
 	ContextID    ContextID           `json:"context_id"`
@@ -183,49 +184,46 @@ func (m *RuntimeManager) Open(ctx context.Context, request OpenSessionRequest) (
 			return nil, err
 		}
 	}
+	fail := func(err error) (*RuntimeSession, error) {
+		if request.Class == ProfilePersistent {
+			err = errors.Join(err, m.unlockProfile(request.ProfileID))
+		}
+		return nil, err
+	}
 	id, err := newOpaqueID("ses")
 	if err != nil {
-		return nil, errors.Join(err, m.unlockProfile(request.ProfileID))
+		return fail(err)
 	}
 	contextID, err := newOpaqueID("ctx")
 	if err != nil {
-		return nil, errors.Join(err, m.unlockProfile(request.ProfileID))
+		return fail(err)
 	}
 	dataDir := request.DataDir
-	if dataDir == "" {
-		base := "persistent"
-		switch request.Class {
-		case ProfileEphemeral:
-			base = "ephemeral"
-		case ProfileAttached:
-			base = "attached"
+	if request.Class == ProfileEphemeral {
+		if dataDir != "" {
+			return fail(&RuntimeError{Class: FailureDenied, Op: "open", Msg: "ephemeral directory is runtime-owned"})
 		}
-		dataDir = filepath.Join(m.root, base, string(request.ProfileID))
+		dataDir = filepath.Join(m.root, "ephemeral", id)
+	} else if dataDir == "" {
+		dataDir = filepath.Join(m.root, string(request.Class), string(request.ProfileID))
 	}
 	if err := ensureContained(m.root, dataDir); err != nil {
-		return nil, errors.Join(err, m.unlockProfile(request.ProfileID))
+		return fail(err)
 	}
-	dataDirCreated := false
-	if _, statErr := os.Lstat(dataDir); errors.Is(statErr, os.ErrNotExist) {
-		dataDirCreated = true
-	} else if statErr != nil {
-		return nil, errors.Join(fmt.Errorf("profile runtime open: inspect data dir: %w", statErr), m.unlockProfile(request.ProfileID))
+	directory, err := prepareProfileDirectory(m.root, dataDir)
+	if err != nil {
+		return fail(fmt.Errorf("profile runtime open: data dir: %w", err))
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, errors.Join(fmt.Errorf("profile runtime open: data dir: %w", err), m.unlockProfile(request.ProfileID))
+	if request.Class == ProfileEphemeral && !directory.created {
+		return fail(&RuntimeError{Class: FailureConflict, Op: "open", Msg: "ephemeral directory already exists"})
 	}
 	created := m.now().UTC()
 	s := &RuntimeSession{ID: SessionID(id), ProfileID: request.ProfileID, ContextID: ContextID(contextID), OwnerUserRef: request.OwnerUserRef, Class: request.Class, State: SessionActive, DataDir: dataDir, CreatedAt: created, ExpiresAt: created.Add(lifetime), Limits: limits, Pages: make(map[PageID]string), Permissions: make(map[string][]string), CrashMarker: true}
+	s.directory = directory
 	m.sessions[s.ID] = s
 	if err := m.persistLocked(); err != nil {
 		delete(m.sessions, s.ID)
-		var cleanupErr error
-		if dataDirCreated {
-			if removeErr := os.Remove(dataDir); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				cleanupErr = fmt.Errorf("profile runtime open: cleanup data dir: %w", removeErr)
-			}
-		}
-		return nil, errors.Join(err, cleanupErr, m.unlockProfile(request.ProfileID))
+		return fail(errors.Join(err, directory.removeOwned(false)))
 	}
 	return cloneSession(s), nil
 }
@@ -487,19 +485,22 @@ func (m *RuntimeManager) Close(ctx context.Context, id SessionID, owner string) 
 	if err != nil {
 		return err
 	}
+	if s.State != SessionActive {
+		return &RuntimeError{Class: FailureConflict, Op: "close", Msg: "session is not active"}
+	}
 	s.State = SessionClosing
 	s.Pages = make(map[PageID]string)
 	s.Usage.Pages = 0
-	if s.Class == ProfileEphemeral {
-		if err := os.RemoveAll(s.DataDir); err != nil {
-			return fmt.Errorf("profile runtime close: remove ephemeral data: %w", err)
-		}
-	}
 	s.State = SessionClosed
 	s.ClosedAt = m.now().UTC()
 	s.CrashMarker = false
-	unlockErr := m.unlockProfile(s.ProfileID)
-	return errors.Join(unlockErr, m.persistLocked())
+	var cleanupErr error
+	if s.Class == ProfilePersistent {
+		cleanupErr = m.unlockProfile(s.ProfileID)
+	} else if s.Class == ProfileEphemeral {
+		cleanupErr = s.directory.removeOwned(true)
+	}
+	return errors.Join(cleanupErr, m.persistLocked())
 }
 
 func (m *RuntimeManager) Expire(ctx context.Context) ([]SessionID, error) {
@@ -518,17 +519,17 @@ func (m *RuntimeManager) Expire(ctx context.Context) ([]SessionID, error) {
 		if s.State != SessionActive || now.Before(s.ExpiresAt) {
 			continue
 		}
+		if s.Class == ProfileEphemeral {
+			unlockErr = errors.Join(unlockErr, s.directory.removeOwned(true))
+		}
 		s.State = SessionExpired
 		s.ClosedAt = now
 		s.CrashMarker = false
 		s.Pages = make(map[PageID]string)
 		s.Usage.Pages = 0
-		if s.Class == ProfileEphemeral {
-			if err := os.RemoveAll(s.DataDir); err != nil {
-				return nil, err
-			}
+		if s.Class == ProfilePersistent {
+			unlockErr = errors.Join(unlockErr, m.unlockProfile(s.ProfileID))
 		}
-		unlockErr = errors.Join(unlockErr, m.unlockProfile(s.ProfileID))
 		expired = append(expired, s.ID)
 	}
 	sort.Slice(expired, func(i, j int) bool { return expired[i] < expired[j] })
@@ -713,16 +714,21 @@ func staleProcessLock(path string) bool {
 func (m *RuntimeManager) unlockProfile(id ProfileID) error {
 	file, ok := m.locks[id]
 	if !ok {
-		path := filepath.Join(m.root, "locks", string(id)+".lock")
-		if staleProcessLock(path) {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove stale profile lock: %w", err)
-			}
-		}
 		return nil
 	}
 	name := file.Name()
 	delete(m.locks, id)
+	owned, err := file.Stat()
+	if err != nil {
+		return errors.Join(err, file.Close())
+	}
+	current, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return file.Close()
+	}
+	if err != nil || !os.SameFile(owned, current) {
+		return errors.Join(errors.New("profile lock changed, refusing removal"), err, file.Close())
+	}
 	var cleanupErr error
 	if err := file.Close(); err != nil {
 		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("close profile lock: %w", err))

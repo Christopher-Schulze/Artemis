@@ -1215,7 +1215,8 @@ Loader contracts carry their real request context: `js.StylesheetLoader(ctx, url
 | Symbol | Kind | Purpose |
 |---|---|---|
 | `profile.BrowserProfile` | struct | browser profile |
-| `profile.ProfileManager` | struct | multi-profile manager |
+| `profile.ProfileManager` | struct | assigns each new profile its owner/name directory. A conflicting data directory is rejected. |
+| `profile.RuntimeManager` | struct | ephemeral sessions use separate runtime-assigned directories. Only the active persistent session releases its profile lock. Failed creation can remove only a newly created empty leaf. |
 | `profile.CredentialStore` | struct | encrypted credential store (AES-256-GCM) |
 | `profile.SessionManager` | struct | session health + auto-relogin |
 | `profile.CookieJar` | struct | cookie persistence + expiry |

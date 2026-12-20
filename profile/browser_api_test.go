@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -122,6 +123,35 @@ func TestGetSessions(t *testing.T) {
 	api.Routes().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
+	}
+}
+
+func TestPostSessionsKeepsPersistentProfileSeparate(t *testing.T) {
+	root := t.TempDir()
+	manager := NewProfileManager(root, nil)
+	profile := &BrowserProfile{Name: "alpha", OwnerUserRef: "owner"}
+	if err := manager.Create(profile); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := NewRuntimeManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewBrowserAPI(manager, nil, nil, nil).WithRuntime(runtime)
+	body := `{"profile_id":"` + string(profile.ID) + `","class":"ephemeral"}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/browser/sessions", strings.NewReader(body))
+	req.Header.Set("X-Artemis-Owner", "owner")
+	w := httptest.NewRecorder()
+	api.Routes().ServeHTTP(w, req)
+	var session RuntimeSession
+	if err := json.Unmarshal(w.Body.Bytes(), &session); err != nil || w.Code != http.StatusCreated || session.DataDir == profile.DataDir {
+		t.Fatalf("session response %d: %s (%v)", w.Code, w.Body, err)
+	}
+	if err := runtime.Close(t.Context(), session.ID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(profile.DataDir); err != nil {
+		t.Fatalf("session cleanup removed the persistent directory: %v", err)
 	}
 }
 
