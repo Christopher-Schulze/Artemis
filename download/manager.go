@@ -227,32 +227,36 @@ func (s *BrowserStage) AdoptContext(ctx context.Context, filename, declaredType 
 	} else if !errors.Is(targetStatErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("download target: %w", targetStatErr)
 	}
+	owned, err := regularDownload(source)
+	if err != nil {
+		return nil, err
+	}
 	if linkErr := os.Link(source, target); linkErr != nil {
 		return nil, fmt.Errorf("download stage commit: %w", linkErr)
 	}
-	download, err := s.manager.adoptLocked(ctx, target, declaredType)
+	download, err := s.manager.adoptLocked(ctx, target, declaredType, owned)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, errors.Join(err, removeCommittedDownload(target))
+		return nil, errors.Join(err, removeCommittedDownload(target, owned))
 	}
 	if err := os.Remove(source); err != nil {
 		finalizeErr := fmt.Errorf("download stage finalize: %w", err)
-		if cleanupErr := removeCommittedDownload(target); cleanupErr != nil {
+		if cleanupErr := removeCommittedDownload(target, owned); cleanupErr != nil {
 			finalizeErr = errors.Join(finalizeErr, fmt.Errorf("download stage rollback: %w", cleanupErr))
 		}
 		return nil, finalizeErr
 	}
 	if err := syncDownloadDirectory(s.manager.dir); err != nil {
-		cleanupErr := removeCommittedDownload(target)
+		cleanupErr := removeCommittedDownload(target, owned)
 		if cleanupErr != nil {
 			return nil, errors.Join(fmt.Errorf("download stage sync: %w", err), fmt.Errorf("download stage rollback: %w", cleanupErr))
 		}
 		return nil, fmt.Errorf("download stage sync: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, errors.Join(err, removeCommittedDownload(target))
+		return nil, errors.Join(err, removeCommittedDownload(target, owned))
 	}
 	return download, nil
 }
@@ -302,7 +306,7 @@ func (m *DownloadManager) DiskUsage() (int64, error) {
 	return m.diskUsageLocked("")
 }
 
-// ResolveTarget accepts a basename or an absolute path inside Directory.
+// ResolveTarget accepts a basename or its absolute path directly in Directory.
 func (m *DownloadManager) ResolveTarget(target string) (string, error) {
 	if m == nil {
 		return "", errors.New("download manager unavailable")
@@ -321,8 +325,8 @@ func (m *DownloadManager) ResolveTarget(target string) (string, error) {
 	if err := ensureDownloadContained(m.dir, target); err != nil {
 		return "", err
 	}
-	if target == m.dir {
-		return "", errors.New("download target must be a file")
+	if filepath.Dir(target) != m.dir {
+		return "", errors.New("download target must be a direct child of the session download directory")
 	}
 	return target, nil
 }
@@ -367,6 +371,12 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	if err != nil {
 		return nil, err
 	}
+	var linked os.FileInfo
+	defer func() {
+		if linked != nil {
+			download, resultErr = finishDownload(ctx, target, linked, download, resultErr)
+		}
+	}()
 	if reserved {
 		defer func() {
 			releaseCtx, releaseCancel := downloadCleanupContext(ctx)
@@ -385,8 +395,6 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 		return nil, fmt.Errorf("download temporary file: %w", err)
 	}
 	temporaryPath := temporary.Name()
-	committed := false
-	targetLinked := false
 	temporaryClosed := false
 	defer func() {
 		if !temporaryClosed {
@@ -394,14 +402,9 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 				resultErr = errors.Join(resultErr, fmt.Errorf("download temporary close: %w", closeErr))
 			}
 		}
-		if !committed && temporaryPath != "" {
+		if temporaryPath != "" {
 			if removeErr := os.Remove(temporaryPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				resultErr = errors.Join(resultErr, fmt.Errorf("download temporary cleanup: %w", removeErr))
-			}
-		}
-		if !committed && targetLinked {
-			if err := removeCommittedDownload(target); err != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("download rollback: %w", err))
 			}
 		}
 	}()
@@ -415,6 +418,10 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	if err := temporary.Sync(); err != nil {
 		return nil, fmt.Errorf("download sync: %w", err)
 	}
+	owned, err := temporary.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("download temporary identity: %w", err)
+	}
 	if err := temporary.Close(); err != nil {
 		return nil, fmt.Errorf("download close: %w", err)
 	}
@@ -425,7 +432,7 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	if err := os.Link(temporaryPath, target); err != nil {
 		return nil, fmt.Errorf("download commit: %w", err)
 	}
-	targetLinked = true
+	linked = owned
 	if err := os.Remove(temporaryPath); err != nil {
 		return nil, fmt.Errorf("download finalize: %w", err)
 	}
@@ -433,10 +440,6 @@ func (m *DownloadManager) StoreContext(ctx context.Context, filename, declaredTy
 	if err := syncDownloadDirectory(m.dir); err != nil {
 		return nil, fmt.Errorf("download directory sync: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	committed = true
 	return &Download{Path: target, Filename: filepath.Base(target), MIME: mimeType, Size: int64(len(content)), SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
 }
 
@@ -463,30 +466,30 @@ func (m *DownloadManager) AdoptContext(ctx context.Context, path, declaredType s
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.adoptLocked(ctx, target, declaredType)
-}
-
-func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType string) (download *Download, resultErr error) {
-	target = filepath.Clean(target)
-	accepted := false
-	defer func() {
-		if accepted {
-			return
-		}
-		if err := removeCommittedDownload(target); err != nil {
-			cleanupErr := fmt.Errorf("download cleanup rejected target: %w", err)
-			resultErr = errors.Join(resultErr, cleanupErr)
-		}
-	}()
-	if err := ctx.Err(); err != nil {
+	info, err := regularDownload(target)
+	if err != nil {
 		return nil, err
 	}
+	return m.adoptLocked(ctx, target, declaredType, info)
+}
+
+func regularDownload(target string) (os.FileInfo, error) {
 	info, err := os.Lstat(target)
 	if err != nil {
 		return nil, fmt.Errorf("download inspect: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("download target is not a regular file")
+	}
+	return info, nil
+}
+
+func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType string, info os.FileInfo) (download *Download, resultErr error) {
+	defer func() {
+		download, resultErr = finishDownload(ctx, target, info, download, resultErr)
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	file, err := os.Open(target)
 	if err != nil {
@@ -495,10 +498,15 @@ func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType 
 	defer func() {
 		if closeErr := file.Close(); closeErr != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("download close: %w", closeErr))
-			accepted = false
-			download = nil
 		}
 	}()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("download opened file: %w", err)
+	}
+	if !os.SameFile(info, opened) {
+		return nil, errors.New("download changed before verification")
+	}
 	prefix := make([]byte, sniffBytes)
 	read, readErr := io.ReadFull(file, prefix)
 	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
@@ -538,10 +546,6 @@ func (m *DownloadManager) adoptLocked(ctx context.Context, target, declaredType 
 			}
 		}()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	accepted = true
 	return &Download{Path: target, Filename: filepath.Base(target), MIME: mimeType, Size: info.Size(), SHA256: hashHex}, nil
 }
 
@@ -737,7 +741,35 @@ func syncDownloadDirectory(path string) (returnErr error) {
 	return returnErr
 }
 
-func removeCommittedDownload(path string) error {
+// Run after reservation release and file close, while the manager still owns the lock.
+func finishDownload(ctx context.Context, target string, owned os.FileInfo, receipt *Download, resultErr error) (*Download, error) {
+	if resultErr == nil {
+		resultErr = ctx.Err()
+	}
+	if resultErr == nil {
+		current, err := os.Lstat(target)
+		if err == nil && os.SameFile(owned, current) && current.Size() == owned.Size() && current.ModTime() == owned.ModTime() {
+			return receipt, nil
+		}
+		resultErr = errors.Join(errors.New("download changed during publication"), err)
+	}
+	if err := removeCommittedDownload(target, owned); err != nil {
+		resultErr = errors.Join(resultErr, fmt.Errorf("download cleanup rejected target: %w", err))
+	}
+	return nil, resultErr
+}
+
+func removeCommittedDownload(path string, owned os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(owned, current) {
+		return errors.New("download target replaced; refusing removal")
+	}
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
