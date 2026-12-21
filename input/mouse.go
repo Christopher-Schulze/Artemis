@@ -39,7 +39,7 @@ type MousePath struct {
 // MouseMoveConfig configures mouse movement behavior
 // (Bezier curve movement + jitter).
 type MouseMoveConfig struct {
-	Steps       int           // number of interpolation steps
+	Steps       int           // number of interpolation steps; 0 derives them from the distance
 	Jitter      float64       // max pixel jitter per point (0 = no jitter)
 	CurveBias   float64       // control point bias (0-1, 0.5 = centered)
 	MinDuration time.Duration // minimum total duration
@@ -52,7 +52,6 @@ type MouseMoveConfig struct {
 // +-50px control point offsets).
 func DefaultMouseMoveConfig() MouseMoveConfig {
 	return MouseMoveConfig{
-		Steps:       25,
 		Jitter:      1.0, // spec: +-1.0px per-step jitter
 		CurveBias:   0.5,
 		MinDuration: 100 * time.Millisecond, // spec: 100ms base
@@ -93,16 +92,6 @@ func GenerateMousePath(start, end MousePoint, cfg MouseMoveConfig, rng MouseRand
 	if rng == nil {
 		rng = random.Source{}
 	}
-	if cfg.Steps <= 0 {
-		cfg.Steps = 25
-	}
-	// Clamp steps to spec range 5-30.
-	if cfg.Steps < 5 {
-		cfg.Steps = 5
-	}
-	if cfg.Steps > 30 {
-		cfg.Steps = 30
-	}
 	if cfg.Jitter < 0 {
 		cfg.Jitter = 0
 	}
@@ -110,6 +99,14 @@ func GenerateMousePath(start, end MousePoint, cfg MouseMoveConfig, rng MouseRand
 	dx := end.X - start.X
 	dy := end.Y - start.Y
 	distance := math.Sqrt(dx*dx + dy*dy)
+	duration := computeCubicDuration(distance, cfg)
+	if cfg.Steps <= 0 {
+		// One step per average 16-23ms frame lets the replayed path take the
+		// computed duration.
+		cfg.Steps = int(duration / (20 * time.Millisecond))
+	}
+	// Clamp steps to spec range 5-30.
+	cfg.Steps = min(max(cfg.Steps, 5), 30)
 
 	// Compute two control points for cubic Bezier with +-50px
 	// random offsets (random control point offsets +-50px).
@@ -150,10 +147,6 @@ func GenerateMousePath(start, end MousePoint, cfg MouseMoveConfig, rng MouseRand
 	// Preserve the exact movement endpoints; jitter applies only in flight.
 	points[0] = start
 	points[cfg.Steps-1] = end
-
-	// Compute duration: 100ms base + 200ms per 2000px
-	// (Duration 100ms base + 200ms per 2000px).
-	duration := computeCubicDuration(distance, cfg)
 
 	return MousePath{
 		Points:   points,

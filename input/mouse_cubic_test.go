@@ -36,8 +36,9 @@ func TestGenerateMousePathCubic(t *testing.T) {
 	cfg := DefaultMouseMoveConfig()
 	path := GenerateMousePath(start, end, cfg, nil)
 
-	if len(path.Points) != cfg.Steps {
-		t.Errorf("points len = %d, want %d", len(path.Points), cfg.Steps)
+	// 583px take 158ms, which is seven frames of 20ms.
+	if len(path.Points) != 7 {
+		t.Errorf("points len = %d, want 7", len(path.Points))
 	}
 	// Movement starts at the exact caller-provided pointer position.
 	if path.Points[0] != start {
@@ -51,6 +52,24 @@ func TestGenerateMousePathCubic(t *testing.T) {
 	// Duration should be >= 100ms (spec: 100ms base)
 	if path.Duration < 100*time.Millisecond {
 		t.Errorf("duration = %v, want >= 100ms", path.Duration)
+	}
+}
+
+// The step count follows the distance, so a replayed path takes about the
+// computed duration at 16-23ms per frame.
+func TestMousePathStepsFollowDistance(t *testing.T) {
+	for _, test := range []struct {
+		distance float64
+		steps    int
+	}{{10, 5}, {500, 7}, {2000, 15}, {4000, 25}, {20000, 30}} {
+		path := MoveMouse(MousePoint{}, MousePoint{X: test.distance})
+		if len(path.Points) != test.steps {
+			t.Errorf("%.0fpx: %d steps, want %d", test.distance, len(path.Points), test.steps)
+		}
+	}
+	sequence := GenerateClickSequence(MousePoint{}, MousePoint{X: 2000}, DefaultClickSequenceConfig(), nil)
+	if steps := len(sequence.MovePath.Points); steps < 14 || steps > 15 {
+		t.Errorf("click approach over 2000px uses %d steps", steps)
 	}
 }
 

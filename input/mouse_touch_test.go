@@ -65,8 +65,8 @@ func TestBezierCurveMidpoint(t *testing.T) {
 // (Bezier curve movement + jitter).
 func TestDefaultMouseMoveConfig(t *testing.T) {
 	cfg := DefaultMouseMoveConfig()
-	if cfg.Steps <= 0 {
-		t.Error("steps should be positive")
+	if cfg.Steps != 0 {
+		t.Error("default steps must derive from the distance")
 	}
 	if cfg.Jitter < 0 {
 		t.Error("jitter should be non-negative")
@@ -80,8 +80,8 @@ func TestGenerateMousePath(t *testing.T) {
 	end := MousePoint{X: 100, Y: 100}
 	cfg := DefaultMouseMoveConfig()
 	path := GenerateMousePath(start, end, cfg, nil)
-	if len(path.Points) != cfg.Steps {
-		t.Errorf("points: got %d, want %d", len(path.Points), cfg.Steps)
+	if len(path.Points) != 5 {
+		t.Errorf("points: got %d, want 5", len(path.Points))
 	}
 	// First point should be approximately start (with jitter)
 	if path.Points[0].X < -5 || path.Points[0].X > 5 {
