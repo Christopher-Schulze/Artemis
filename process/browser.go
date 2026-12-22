@@ -837,6 +837,20 @@ func (b *Browser) cleanup() {
 	})
 }
 
+// startupTerminationGrace bounds the graceful phase of a browser that never
+// became ready. Chromium can ignore SIGTERM while it starts, and an instance
+// without an endpoint has no session to save.
+const startupTerminationGrace = 250 * time.Millisecond
+
+func (b *Browser) terminationGrace() time.Duration {
+	select {
+	case <-b.ready:
+		return b.shutdown
+	default:
+		return min(b.shutdown, startupTerminationGrace)
+	}
+}
+
 func (b *Browser) terminate() error {
 	select {
 	case <-b.processDone:
@@ -845,7 +859,7 @@ func (b *Browser) terminate() error {
 		if err := SignalProcessGroup(b.cmd.Process, syscall.SIGTERM); err != nil {
 			return fmt.Errorf("terminate Chromium process group: %w", err)
 		}
-		timer := time.NewTimer(b.shutdown)
+		timer := time.NewTimer(b.terminationGrace())
 		select {
 		case <-b.processDone:
 			if !timer.Stop() {

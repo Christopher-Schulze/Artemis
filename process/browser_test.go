@@ -755,6 +755,20 @@ func TestCloseForcesUnresponsiveProcessGroup(t *testing.T) {
 	}
 }
 
+func TestBrowserThatNeverBecameReadyIsNotGivenTheFullShutdownTime(t *testing.T) {
+	const shutdown = 5 * time.Second
+	started := time.Now()
+	_, err := Launch(context.Background(), LaunchConfig{
+		BinaryPath: writeBrowserScript(t, "#!/bin/sh\ntrap '' TERM INT\nwhile :; do sleep 1; done\n"), StartupTimeout: 300 * time.Millisecond, ShutdownTimeout: shutdown,
+	})
+	if err == nil {
+		t.Fatal("a browser without an endpoint was reported ready")
+	}
+	if took := time.Since(started); took >= shutdown {
+		t.Fatalf("failed start held its caller for %s", took)
+	}
+}
+
 func TestCappedOutputRetainsTail(t *testing.T) {
 	output := newCappedOutput(5)
 	if _, err := output.Write([]byte("abc")); err != nil {
