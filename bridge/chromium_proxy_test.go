@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -264,5 +265,59 @@ func closeBridgeTestResource(t *testing.T, label string, close func() error) {
 	t.Helper()
 	if err := close(); err != nil {
 		t.Errorf("close %s: %v", label, err)
+	}
+}
+
+// TestChromiumPolicyProxyServesOneRequestPerConnection sends a second request on
+// the same connection, once valid and once with bare LF line endings. Neither may
+// be answered: only the first header block of a connection was strictly checked.
+func TestChromiumPolicyProxyServesOneRequestPerConnection(t *testing.T) {
+	var served atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		served.Add(1)
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	proxy, err := newChromiumPolicyProxy(context.Background(), newProxyTestPolicy(t, backend.URL, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := proxy.Close(); closeErr != nil {
+			t.Errorf("close policy proxy: %v", closeErr)
+		}
+	})
+	host := strings.TrimPrefix(backend.URL, "http://")
+	valid := "GET " + backend.URL + "/ HTTP/1.1\r\nHost: " + host + "\r\n\r\n"
+	for name, second := range map[string]string{"valid": valid, "bare LF": strings.ReplaceAll(valid, "\r\n", "\n")} {
+		t.Run(name, func(t *testing.T) {
+			before := served.Load()
+			connection, err := net.Dial("tcp4", proxy.listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = connection.Close() }()
+			if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(connection, valid+second); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(connection)
+			response, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusNoContent || !response.Close {
+				t.Fatalf("status=%d close=%v, want the first request answered and the connection announced closed", response.StatusCode, response.Close)
+			}
+			if again, err := http.ReadResponse(reader, nil); err == nil {
+				t.Fatalf("second request on the connection was answered with %d", again.StatusCode)
+			}
+			if got := served.Load() - before; got != 1 {
+				t.Fatalf("backend served %d requests, want 1", got)
+			}
+		})
 	}
 }

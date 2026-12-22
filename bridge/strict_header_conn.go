@@ -33,7 +33,8 @@ func (listener strictHeaderListener) Accept() (net.Conn, error) {
 	return &strictHeaderConn{Conn: conn}, nil
 }
 
-// strictHeaderConn sniffs the first header block of a connection: it reads
+// strictHeaderConn sniffs the first header block of a connection, which is the
+// only one because the proxy server closes after one request: it reads
 // until the CRLF terminator (bounded by strictHeaderCap), validates the
 // block (CRLF-only line endings, valid UTF-8, no control bytes, cap), and
 // only then replays the buffered bytes to the HTTP parser. Body and

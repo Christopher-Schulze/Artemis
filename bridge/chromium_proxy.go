@@ -58,11 +58,14 @@ func newChromiumPolicyProxy(ctx context.Context, policy *network.Policy) (*chrom
 		MaxIdleConns: 32, MaxIdleConnsPerHost: 8, IdleConnTimeout: 30 * time.Second,
 	}
 	proxy.server = &http.Server{
-		Handler: proxy, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
+		Handler: proxy, ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes: strictHeaderCap,
 		BaseContext:    func(net.Listener) context.Context { return lifetime },
 		ErrorLog:       log.New(io.Discard, "", 0),
 	}
+	// The strict header check covers the first header block of a connection, so a
+	// connection carries exactly one request. An established tunnel is unaffected.
+	proxy.server.SetKeepAlivesEnabled(false)
 	proxy.reverse = proxy.newReverseProxy()
 	go proxy.serve()
 	return proxy, nil
