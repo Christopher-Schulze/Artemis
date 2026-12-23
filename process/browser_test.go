@@ -769,6 +769,53 @@ func TestBrowserThatNeverBecameReadyIsNotGivenTheFullShutdownTime(t *testing.T) 
 	}
 }
 
+// A temporary profile is deleted after the exit, so waiting for Chromium to write
+// it is lost time, and the killed browser's socket directory must not stay. A
+// kept profile gets the full time.
+func TestOnlyAKeptProfileIsWorthTheFullExitTime(t *testing.T) {
+	sockets := t.TempDir()
+	socket := filepath.Join(sockets, "com.browser.instance", "SingletonSocket")
+	if err := os.Mkdir(filepath.Dir(socket), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(socket, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const profileReady = "mkdir -p \"$profile\"\n"
+	script := strings.Replace(browserIgnoresTermScript, profileReady, profileReady+"ln -s '"+socket+"' \"$profile/SingletonSocket\"\n", 1)
+	launch := func(profile string) *Browser {
+		t.Helper()
+		browser, err := Launch(t.Context(), LaunchConfig{
+			BinaryPath: writeBrowserScript(t, script), UserDataDir: profile,
+			StartupTimeout: 5 * time.Second, ShutdownTimeout: 4 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return browser
+	}
+	closeTime := func(browser *Browser) time.Duration {
+		t.Helper()
+		started := time.Now()
+		if err := browser.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(started)
+	}
+	if took := closeTime(launch(t.TempDir())); took < 4*time.Second {
+		t.Fatalf("a kept profile was cut off after %s", took)
+	}
+	if _, err := os.Stat(socket); err != nil {
+		t.Fatalf("the socket of a kept profile was removed: %v", err)
+	}
+	if took := closeTime(launch("")); took >= 3*time.Second {
+		t.Fatalf("a temporary profile held its caller for %s", took)
+	}
+	if _, err := os.Stat(filepath.Dir(socket)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket directory survived the killed browser: %v", err)
+	}
+}
+
 func TestCappedOutputRetainsTail(t *testing.T) {
 	output := newCappedOutput(5)
 	if _, err := output.Write([]byte("abc")); err != nil {

@@ -30,13 +30,19 @@ func SweepOrphanCodeSignClones() {
 	if base == "" {
 		return
 	}
+	// Listed before the snapshot of open files, so a clone that appears in
+	// between is never a candidate.
+	clones := codeSignClones(base)
+	if len(clones) == 0 {
+		return
+	}
 	inUse, ok := openCloneIDs()
 	if !ok {
 		// Could not determine which clones are live; do not risk deleting a
 		// clone that still backs a running browser.
 		return
 	}
-	removeOrphanClones(base, inUse)
+	removeOrphanClones(clones, inUse)
 }
 
 // codeSignCloneDir returns the per-user directory that macOS uses for code-sign
@@ -54,14 +60,19 @@ func codeSignCloneDir() string {
 	return x
 }
 
-// removeOrphanClones removes every code-sign clone directory under base whose
-// directory name is not present in inUse. It is best-effort: directories that
-// fail to remove are skipped. It returns the directories it removed.
-func removeOrphanClones(base string, inUse map[string]bool) []string {
+// codeSignClones lists the code-sign clone directories under base.
+func codeSignClones(base string) []string {
 	clones, err := filepath.Glob(filepath.Join(base, "*.code_sign_clone", "code_sign_clone.*"))
-	if err != nil || len(clones) == 0 {
+	if err != nil {
 		return nil
 	}
+	return clones
+}
+
+// removeOrphanClones removes every given clone directory whose name is not
+// present in inUse. It is best-effort: directories that
+// fail to remove are skipped. It returns the directories it removed.
+func removeOrphanClones(clones []string, inUse map[string]bool) []string {
 	removed := make([]string, 0, len(clones))
 	for _, dir := range clones {
 		if inUse[filepath.Base(dir)] {
@@ -77,9 +88,10 @@ func removeOrphanClones(base string, inUse map[string]bool) []string {
 // openCloneIDs returns the set of code-sign clone directory names that a live
 // process currently holds open, taken from a single lsof snapshot. The bool is
 // false when lsof cannot be run, so callers can skip the sweep rather than treat
-// "no signal" as "nothing in use".
+// "no signal" as "nothing in use". -n and -P keep lsof from looking up a name for
+// every open connection, which took seconds before the first browser launch.
 func openCloneIDs() (map[string]bool, bool) {
-	out, err := exec.CommandContext(context.Background(), "lsof", "-Fn").Output()
+	out, err := exec.CommandContext(context.Background(), "lsof", "-nP", "-Fn").Output()
 	if err != nil {
 		return nil, false
 	}

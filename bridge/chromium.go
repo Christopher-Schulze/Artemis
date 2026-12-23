@@ -868,8 +868,11 @@ func (b *ChromiumBrowser) close() error {
 		if b.process != nil && err == nil {
 			select {
 			case <-b.process.Exited():
-			case <-time.After(defaultGracefulCloseTimeout):
-				warning = "chromium_graceful_exit_timed_out"
+			case <-time.After(b.process.ExitGrace(defaultGracefulCloseTimeout)):
+				// A temporary profile is deleted anyway, so ending it early is normal.
+				if b.process.ExitGrace(defaultGracefulCloseTimeout) == defaultGracefulCloseTimeout {
+					warning = "chromium_graceful_exit_timed_out"
+				}
 			}
 		}
 	}

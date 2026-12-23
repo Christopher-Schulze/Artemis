@@ -100,6 +100,7 @@ type Browser struct {
 	profileDir      string
 	profileLease    string
 	removeProfile   bool
+	socketDir       string // Chromium's own directory outside a temporary profile
 	shutdown        time.Duration
 	output          *cappedOutput
 	done            chan struct{}
@@ -390,6 +391,9 @@ func startProcess(ctx context.Context, config LaunchConfig, binary Binary, profi
 	}
 	browser.mu.Lock()
 	browser.endpoint = endpoint
+	if removeProfile {
+		browser.socketDir = singletonSocketDir(profileDir)
+	}
 	browser.mu.Unlock()
 	close(browser.ready)
 	return browser, true, nil
@@ -829,6 +833,9 @@ func (b *Browser) cleanup() {
 			result = errors.Join(result, fmt.Errorf("release profile lease: %w", err))
 		}
 		if b.removeProfile {
+			if err := removeSingletonSocket(b.socketDir); err != nil {
+				result = errors.Join(result, fmt.Errorf("remove Chromium instance socket: %w", err))
+			}
 			if err := os.RemoveAll(b.profileDir); err != nil {
 				result = errors.Join(result, fmt.Errorf("remove Chromium profile: %w", err))
 			}
@@ -837,17 +844,55 @@ func (b *Browser) cleanup() {
 	})
 }
 
-// startupTerminationGrace bounds the graceful phase of a browser that never
-// became ready. Chromium can ignore SIGTERM while it starts, and an instance
-// without an endpoint has no session to save.
-const startupTerminationGrace = 250 * time.Millisecond
+// singletonSocketDir returns the directory that Chromium creates in the system
+// temporary directory for its instance socket. Only the link in the profile
+// names it, and Chromium deletes that link long before the directory.
+func singletonSocketDir(profileDir string) string {
+	socket, err := os.Readlink(filepath.Join(profileDir, singletonSocketName))
+	if err != nil || !filepath.IsAbs(socket) || filepath.Base(socket) != singletonSocketName {
+		return ""
+	}
+	return filepath.Dir(socket)
+}
+
+const singletonSocketName = "SingletonSocket"
+
+// removeSingletonSocket removes what a killed Chromium leaves in dir. Plain
+// removals: a directory with anything else in it stays.
+func removeSingletonSocket(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	var result error
+	for _, path := range []string{filepath.Join(dir, singletonSocketName), filepath.Join(dir, "SingletonCookie"), dir} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+// unsavedTerminationGrace bounds the graceful phase of a browser that has
+// nothing to save: one that never became ready, or one whose temporary profile
+// is deleted right after its exit. Chromium can ignore SIGTERM while it starts
+// and otherwise takes about five seconds to write a profile.
+const unsavedTerminationGrace = 250 * time.Millisecond
+
+// ExitGrace returns how long a requested exit may take before the browser is
+// killed. Only a kept profile is worth the full limit.
+func (b *Browser) ExitGrace(limit time.Duration) time.Duration {
+	if b.removeProfile {
+		return min(limit, unsavedTerminationGrace)
+	}
+	return limit
+}
 
 func (b *Browser) terminationGrace() time.Duration {
 	select {
 	case <-b.ready:
-		return b.shutdown
+		return b.ExitGrace(b.shutdown)
 	default:
-		return min(b.shutdown, startupTerminationGrace)
+		return min(b.shutdown, unsavedTerminationGrace)
 	}
 }
 

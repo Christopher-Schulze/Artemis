@@ -8,8 +8,10 @@ import (
 	"mime"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -84,7 +86,50 @@ func (p *replayRedactor) compileCustom(cfg RedactionConfig) error {
 	return nil
 }
 
+// minRememberedReplayText is the size from which one search costs clearly more
+// than the digest that avoids repeating it.
+const minRememberedReplayText = 64 << 10
+
+// cleanReplayTexts remembers large texts in which a profile found nothing. One
+// replay checks the same page at capture, sealing, every decode and the result;
+// each repeated search took about a second per megabyte.
+var cleanReplayTexts replayTextMemory
+
+type replayTextMemory struct {
+	mu      sync.Mutex
+	digests [64][sha256.Size]byte
+	next    int
+}
+
+func (m *replayTextMemory) contains(digest [sha256.Size]byte) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Contains(m.digests[:], digest)
+}
+
+func (m *replayTextMemory) add(digest [sha256.Size]byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.digests[m.next] = digest
+	m.next = (m.next + 1) % len(m.digests)
+}
+
 func (p *replayRedactor) text(value string) (string, []string, error) {
+	if len(value) < minRememberedReplayText || len(value) > maxReplayTextBytes || p.hash == "" {
+		return p.searchText(value)
+	}
+	digest := sha256.Sum256([]byte(p.hash + value))
+	if cleanReplayTexts.contains(digest) {
+		return value, nil, nil
+	}
+	redacted, matched, err := p.searchText(value)
+	if err == nil && len(matched) == 0 {
+		cleanReplayTexts.add(digest)
+	}
+	return redacted, matched, err
+}
+
+func (p *replayRedactor) searchText(value string) (string, []string, error) {
 	if len(value) > maxReplayTextBytes || !utf8.ValidString(value) {
 		return "", nil, fmt.Errorf("replay: invalid or oversized redaction input")
 	}

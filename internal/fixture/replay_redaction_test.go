@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Christopher-Schulze/Artemis/engine"
 )
@@ -229,5 +230,49 @@ func TestReplayBuiltinPatternCompilationReturnsErrorsAndProfileBindsDefinitions(
 	second, err := encodeReplayProfile("mask", patterns)
 	if err != nil || string(first) == string(second) {
 		t.Fatal("profile omitted its actual replacement definition")
+	}
+}
+
+// A large clean text is searched once per profile. A changed text, a text with
+// a secret and another profile are always searched.
+func TestReplayRedactorRemembersOnlyLargeCleanTexts(t *testing.T) {
+	profile := func(patterns ...string) *replayRedactor {
+		t.Helper()
+		created, err := newReplayRedactor(RedactionConfig{Enabled: true, Patterns: patterns})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+	clean := strings.Repeat("plain retained text ", 8000)
+	standard, strict := profile(), profile("retained")
+	for range 2 {
+		if text, matched, err := standard.text(clean); err != nil || text != clean || len(matched) != 0 {
+			t.Fatalf("clean text changed: %v, %v", matched, err)
+		}
+		for name, changed := range map[string]struct {
+			redactor *replayRedactor
+			text     string
+		}{
+			"secret appended": {standard, clean + "mail person@example.com"},
+			"other profile":   {strict, clean},
+		} {
+			if text, matched, err := changed.redactor.text(changed.text); err != nil || text == changed.text || len(matched) == 0 {
+				t.Fatalf("%s passed as clean: %v, %v", name, matched, err)
+			}
+		}
+	}
+	measure := func(check func(string) (string, []string, error)) time.Duration {
+		t.Helper()
+		started := time.Now()
+		for range 3 {
+			if _, _, err := check(clean); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return time.Since(started)
+	}
+	if searched, remembered := measure(standard.searchText), measure(standard.text); remembered*5 > searched {
+		t.Fatalf("a known clean text took %v, a search %v", remembered, searched)
 	}
 }
