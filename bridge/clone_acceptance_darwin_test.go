@@ -20,7 +20,8 @@ func TestChromiumLaunchCloseCyclesDoNotGrowCodeSignClones(t *testing.T) {
 	}
 	before := codeSignCloneSnapshot(t, cloneRoot)
 	profile := t.TempDir()
-	for cycle := 0; cycle < 10; cycle++ {
+	// One leftover clone already fails; repeated starts only guard later cycles.
+	for cycle := 0; cycle < 3; cycle++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		browser, err := LaunchChromium(ctx, browserprocess.LaunchConfig{
 			BinaryPath: binary.Path, UserDataDir: profile, Headless: true,

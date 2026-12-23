@@ -920,7 +920,6 @@ profile:ResourceLimits
 profile:ResourceUsage
 profile:RuntimeError
 profile:RuntimeFailure
-profile:RuntimeManager
 profile:RuntimeSession
 profile:RuntimeSessionState
 profile:SaveStorageStateFile

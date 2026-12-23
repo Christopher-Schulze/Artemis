@@ -886,6 +886,10 @@ Each admitted action receives a random 128-bit `actionId`. `evidence.effect` dis
 
 | Symbol | Kind | Purpose |
 |---|---|---|
+| `actions.ScreenshotAdmission` | func type | encloses the native capture and the pixel decoding of one screenshot under the host's admission |
+| `process.AdmittedChildProcessRegistrar` | interface | child registrar that also receives the launch grant, so the host can bind CPU ownership to the Chromium process group |
+| `process.ProcessGroupAlive(process)` | func | reports whether a live member of an owned process group remains; a group of only zombies counts as gone |
+| `process.RecoverOrphanedProfile(ctx, profileDir)` | func | ends a browser that a crashed host left behind and removes its stale lease; refuses when the lease does not prove ownership |
 | `actions.NewClickAction(ref)` | func | create click action for ARIA ref |
 | `actions.ClickWithMovement(ctx, runtime, ref, start, target)` | func | click on the runtime after moving along a generated Bezier path |
 | `actions.HumanProfile` | struct | `Request.Human`: real CDP human-like input. Click: Bezier approach with frame timing, pre-click delay, ±5 px target offset, 30-119 ms hold, jittered release (explicit `MovePath`/`PreClickDelay` override). Type: per-key rawKeyDown/char/keyUp with character-aware or `KeyDelay`±`KeyVariance` rhythm and `TypoRate` wrong-key/Backspace corrections. Scroll: eased `ScrollSteps` wheel events over `ScrollDuration`. Non-zero `Seed` reproduces a sequence; bounds are validated; cancellation always delivers pending keyUp/mouseReleased. `ClickAction`, `TypeAction` and `ScrollAction` map their fields into it; `Request.Button` selects left/right/middle |

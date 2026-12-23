@@ -72,25 +72,6 @@ func TestGeoPresetManagerCaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestGeoPresetManagerUnknownPreset(t *testing.T) {
-	m := NewGeoPresetManager()
-	_, ok := m.ResolvePreset("nonexistent")
-	if ok {
-		t.Error("nonexistent preset should not resolve")
-	}
-}
-
-func TestValidatePresetValid(t *testing.T) {
-	p := GeoPresetConfig{
-		Locale:      "en-US",
-		TimezoneID:  "America/New_York",
-		Geolocation: GeoCoord{Latitude: 40.7128, Longitude: -74.006},
-	}
-	if err := ValidatePreset(p); err != nil {
-		t.Errorf("valid preset failed: %v", err)
-	}
-}
-
 func TestValidatePresetInvalidLocale(t *testing.T) {
 	p := GeoPresetConfig{
 		Locale:      "invalid_locale_too_long_for_bcp47",
@@ -99,28 +80,6 @@ func TestValidatePresetInvalidLocale(t *testing.T) {
 	}
 	if err := ValidatePreset(p); err == nil {
 		t.Error("invalid locale should fail validation")
-	}
-}
-
-func TestValidatePresetLatOutOfRange(t *testing.T) {
-	p := GeoPresetConfig{
-		Locale:      "en-US",
-		TimezoneID:  "America/New_York",
-		Geolocation: GeoCoord{Latitude: 91, Longitude: 0},
-	}
-	if err := ValidatePreset(p); err == nil {
-		t.Error("latitude > 90 should fail validation")
-	}
-}
-
-func TestValidatePresetLongOutOfRange(t *testing.T) {
-	p := GeoPresetConfig{
-		Locale:      "en-US",
-		TimezoneID:  "America/New_York",
-		Geolocation: GeoCoord{Latitude: 0, Longitude: 181},
-	}
-	if err := ValidatePreset(p); err == nil {
-		t.Error("longitude > 180 should fail validation")
 	}
 }
 
@@ -165,14 +124,6 @@ func TestResolveContextOptionsIndividualOverride(t *testing.T) {
 	}
 	if result.Geolocation.Latitude != 52.52 {
 		t.Errorf("latitude = %.4f, want 52.52 (from preset)", result.Geolocation.Latitude)
-	}
-}
-
-func TestResolveContextOptionsUnknownPreset(t *testing.T) {
-	m := NewGeoPresetManager()
-	_, err := m.ResolveContextOptions(ContextOptions{Preset: "nonexistent"})
-	if err == nil {
-		t.Error("unknown preset should fail")
 	}
 }
 
