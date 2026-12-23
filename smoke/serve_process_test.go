@@ -19,7 +19,7 @@ import (
 func buildRealSmokeArtemis(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "artemis")
-	command := exec.CommandContext(t.Context(), "go", "build", "-o", path, "../cmd/artemis")
+	command := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-ldflags=-s -w", "-o", path, "../cmd/artemis")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build actual Artemis: %v %s", err, output)
 	}

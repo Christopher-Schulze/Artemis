@@ -82,7 +82,7 @@ func TestSmokeBinaryRejectedInputsLeaveNoOwnedDirectory(t *testing.T) {
 
 func TestSmokeBinaryUnavailableVCSCannotClaimKnownCleanBuild(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "artemis")
-	command := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", path, "../cmd/artemis")
+	command := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-ldflags=-s -w", "-o", path, "../cmd/artemis")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build actual binary without VCS metadata: %v %s", err, output)
 	}

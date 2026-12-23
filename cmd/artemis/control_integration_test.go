@@ -53,7 +53,7 @@ func TestCLIControlPersistsAcrossProcessesAndRejectsAnotherClient(t *testing.T) 
 	defer host.Close()
 	endpoint := "ws" + strings.TrimPrefix(host.URL, "http") + "/"
 	binary := filepath.Join(t.TempDir(), "artemis")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-ldflags=-s -w", "-o", binary, ".")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build real CLI: %v\n%s", err, output)
 	}

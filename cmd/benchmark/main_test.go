@@ -45,7 +45,7 @@ func TestBenchmarkCmdRuns(t *testing.T) {
 	// Build the binary
 	binDir := t.TempDir()
 	binPath := filepath.Join(binDir, "benchmark")
-	cmd := newBenchmarkTestCommand(t.Context(), "go", "build", "-o", binPath, ".")
+	cmd := newBenchmarkTestCommand(t.Context(), "go", "build", "-buildvcs=false", "-ldflags=-s -w", "-o", binPath, ".")
 	cmd.Dir = "."
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
