@@ -193,6 +193,9 @@ type ChromiumBrowser struct {
 	processDone   chan struct{}
 	policy        *network.Policy
 	policyProxy   *chromiumPolicyProxy
+	// behindProxy is set when the process sends all traffic through a policy proxy.
+	behindProxy   bool
+	webSockets    *network.WebSocketGuard
 	targetScripts TargetScriptConfig
 	closed        bool
 	stopped       bool
@@ -229,6 +232,23 @@ var cloneSweepOnce sync.Once
 // LaunchChromium launches and validates an owned Chromium process.
 func LaunchChromium(ctx context.Context, config browserprocess.LaunchConfig) (*ChromiumBrowser, error) {
 	cloneSweepOnce.Do(browserprocess.SweepOrphanCodeSignClones)
+	policy, err := launchPolicy(config)
+	if err != nil {
+		return nil, err
+	}
+	process, err := launchBehindPolicy(ctx, config, policy)
+	if err != nil {
+		return nil, err
+	}
+	browser, err := connectChromium(ctx, process.Endpoint(), process.Browser, policy, process.proxy)
+	if err != nil {
+		return nil, errors.Join(err, process.Close())
+	}
+	return browser, nil
+}
+
+// launchPolicy builds the network policy of an owned Chromium process.
+func launchPolicy(config browserprocess.LaunchConfig) (*network.Policy, error) {
 	policyConfig := network.PolicyConfig{
 		AllowedPorts: config.AllowedPorts, AllowPrivateNetworks: config.AllowPrivateNetworks,
 	}
@@ -246,23 +266,7 @@ func LaunchChromium(ctx context.Context, config browserprocess.LaunchConfig) (*C
 		}
 		policy.SetRequestFilter(filter)
 	}
-	proxy, err := newChromiumPolicyProxy(ctx, policy)
-	if err != nil {
-		return nil, err
-	}
-	config.PolicyProxyURL = proxy.URL()
-	processOwner, err := browserprocess.Launch(ctx, config)
-	if err != nil {
-		_ = proxy.Close()
-		return nil, err
-	}
-	browser, err := connectChromium(ctx, processOwner.Endpoint(), processOwner, policy, proxy)
-	if err != nil {
-		_ = processOwner.Close()
-		_ = proxy.Close()
-		return nil, err
-	}
-	return browser, nil
+	return policy, nil
 }
 
 func connectChromium(ctx context.Context, endpoint string, processOwner *browserprocess.Browser, policy *network.Policy, proxy *chromiumPolicyProxy) (*ChromiumBrowser, error) {
@@ -276,7 +280,8 @@ func connectChromium(ctx context.Context, endpoint string, processOwner *browser
 	browser := &ChromiumBrowser{
 		transport: transport, process: processOwner, endpoint: endpoint, owned: processOwner != nil,
 		contexts: make(map[string]*BrowserContext), pages: make(map[string]*Page), sessionMap: make(map[string]*Page),
-		maxPages: defaultChromiumMaxPages, policy: policy, policyProxy: proxy,
+		maxPages: defaultChromiumMaxPages, policy: policy, policyProxy: proxy, behindProxy: proxy != nil,
+		webSockets: network.NewWebSocketGuardWithPolicy(network.WebSocketGuardConfig{Enabled: true}, policy),
 	}
 	browser.version = version
 	browser.monitor = monitor
@@ -1663,6 +1668,13 @@ func (p *Page) monitorFrameTargets(ctx context.Context, sub *CDPSubscription) {
 			p.runPolicyRequestWorker(ctx, jobs)
 		}()
 	}
+	// WebSocket checks can wait for a name lookup and must not hold up requests.
+	webSockets := make(chan network.WebSocketEvent, webSocketCheckQueue)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		p.runWebSocketChecks(ctx, webSockets)
+	}()
 	defer func() {
 		cancel()
 		sub.Close()
@@ -1684,7 +1696,7 @@ func (p *Page) monitorFrameTargets(ctx context.Context, sub *CDPSubscription) {
 				p.setState(TargetStateDetached, err.Error())
 				return
 			}
-			if !p.handleFetchEvent(event, jobs) {
+			if !p.handleFetchEvent(event, jobs) || !p.handleWebSocketEvent(event, webSockets) {
 				return
 			}
 			if event.Method != "Target.attachedToTarget" && event.Method != "Target.detachedFromTarget" {

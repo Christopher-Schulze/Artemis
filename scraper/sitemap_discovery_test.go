@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Christopher-Schulze/Artemis/network"
 )
@@ -97,6 +98,25 @@ func TestDiscoverSitemapURLsFollowsIndexesWithinTheOriginHost(t *testing.T) {
 	}
 	if len(discovery.Sitemaps) != 3 || len(discovery.Failures) != 1 || !strings.HasSuffix(discovery.Failures[0].URL, "/maps/broken.xml") || discovery.Truncated {
 		t.Fatalf("sitemap traversal/failures wrong: sitemaps=%v failures=%+v truncated=%t", discovery.Sitemaps, discovery.Failures, discovery.Truncated)
+	}
+}
+
+func TestDiscoverSitemapURLsSpacesItsRequests(t *testing.T) {
+	var last time.Time
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/robots.txt" {
+			return
+		}
+		if since := time.Since(last); since < 45*time.Millisecond {
+			t.Errorf("%s followed after %v", r.URL.Path, since)
+		}
+		last, requests = time.Now(), requests+1
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	if _, err := DiscoverSitemapURLs(t.Context(), sitemapTestClient(t, server), server.URL, SitemapLimits{}); err != nil || requests != 2 {
+		t.Fatalf("%d requests, %v", requests, err)
 	}
 }
 

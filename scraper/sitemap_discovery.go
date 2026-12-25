@@ -19,7 +19,7 @@ import (
 // select the sitemap-protocol defaults.
 type SitemapLimits struct {
 	MaxDepth    int   // sitemap-index nesting, default 3
-	MaxSitemaps int   // fetched sitemap documents, default 50
+	MaxSitemaps int   // requested sitemap documents, missing ones included, default 50
 	MaxURLs     int   // collected page URLs, default 50,000
 	MaxBytes    int64 // per document after decompression, default 50 MiB
 }
@@ -92,9 +92,15 @@ func DiscoverSitemapURLs(ctx context.Context, client *network.HTTPClient, origin
 		if !ok || seenSitemaps[location] {
 			continue
 		}
-		if len(result.Sitemaps) >= limits.MaxSitemaps {
+		if len(seenSitemaps) >= limits.MaxSitemaps {
 			result.Truncated = true
 			break
+		}
+		if len(seenSitemaps) > 0 {
+			if err := network.WaitRequestDelay(ctx, 0); err != nil {
+				result.Truncated = true
+				return result, err
+			}
 		}
 		seenSitemaps[location] = true
 		document, found, err := fetchSitemapDocument(ctx, client, location, limits.MaxBytes)

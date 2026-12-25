@@ -441,6 +441,8 @@ func chromiumArgs(config LaunchConfig, profileDir string) []string {
 			"--proxy-bypass-list=<-loopback>",
 			"--host-resolver-rules="+policyHostResolverRule,
 			"--disable-quic",
+			// WebRTC would send UDP past the proxy and show the real address.
+			"--webrtc-ip-handling-policy=disable_non_proxied_udp",
 		)
 	}
 	args = append(args, mergeDisableFeatures(config.ExtraArgs)...)

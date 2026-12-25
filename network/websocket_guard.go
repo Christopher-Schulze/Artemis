@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -84,6 +85,8 @@ type WebSocketDecision struct {
 	Reason   string           `json:"reason"`
 	Original string           `json:"original_url"`
 	Redirect string           `json:"redirect_url,omitempty"`
+	// Unresolved is set when the target has no address, so nothing can connect.
+	Unresolved bool `json:"unresolved,omitempty"`
 }
 
 // WebSocketGuard intercepts Network.webSocketCreated events and
@@ -152,13 +155,29 @@ func (g *WebSocketGuard) Stats() WebSocketGuardStats {
 // Evaluate checks a WebSocket creation event against the guard config
 // (validate WebSocket URLs through proxy, block bypass).
 func (g *WebSocketGuard) Evaluate(event WebSocketEvent) WebSocketDecision {
+	return g.EvaluateContext(context.Background(), event)
+}
+
+// EvaluateContext is Evaluate with a caller that can end the name lookup.
+func (g *WebSocketGuard) EvaluateContext(ctx context.Context, event WebSocketEvent) WebSocketDecision {
+	// The decision can wait for a name lookup, so it runs outside the lock.
+	g.mu.RLock()
+	config, policy, policyErr := g.config, g.policy, g.policyErr
+	g.mu.RUnlock()
+	decision := evaluateWebSocket(ctx, event, config, policy, policyErr)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-
 	g.stats.Total++
-
-	if !g.config.Enabled {
+	if decision.Verdict == WebSocketVerdictAllow {
 		g.stats.Allowed++
+	} else {
+		g.stats.Blocked++
+	}
+	return decision
+}
+
+func evaluateWebSocket(ctx context.Context, event WebSocketEvent, config WebSocketGuardConfig, policy *Policy, policyErr error) WebSocketDecision {
+	if !config.Enabled {
 		return WebSocketDecision{
 			Verdict:  WebSocketVerdictAllow,
 			Reason:   "guard disabled",
@@ -166,45 +185,34 @@ func (g *WebSocketGuard) Evaluate(event WebSocketEvent) WebSocketDecision {
 		}
 	}
 
-	if g.policyErr != nil {
-		g.stats.Blocked++
+	if policyErr != nil {
 		return WebSocketDecision{
 			Verdict:  WebSocketVerdictBlock,
-			Reason:   fmt.Sprintf("invalid policy config: %v", g.policyErr),
+			Reason:   fmt.Sprintf("invalid policy config: %v", policyErr),
 			Original: event.URL,
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), g.policy.Config().DialTimeout)
+	ctx, cancel := context.WithTimeout(ctx, policy.Config().DialTimeout)
 	defer cancel()
-	if err := g.policy.ValidateRequest(
-		ctx,
-		event.URL,
-		http.MethodGet,
-		"",
-		0,
-		TargetWebSocket,
-		g.config.SessionID,
-	); err != nil {
-		g.stats.Blocked++
+	// The ad filter is left out: a blocked tracker is no way around the policy.
+	if _, err := policy.ResolveURL(ctx, event.URL, TargetWebSocket, config.SessionID); err != nil {
+		var lookup *net.DNSError
 		return WebSocketDecision{
-			Verdict:  WebSocketVerdictBlock,
-			Reason:   err.Error(),
-			Original: event.URL,
+			Verdict: WebSocketVerdictBlock, Reason: err.Error(), Original: event.URL,
+			Unresolved: errors.As(err, &lookup) || ctx.Err() != nil,
 		}
 	}
 
-	if g.config.BlockDirectConnections && g.config.ProxyHost != "" {
-		if !matchesProxyTarget(event.URL, g.config.ProxyHost) {
-			g.stats.Blocked++
+	if config.BlockDirectConnections && config.ProxyHost != "" {
+		if !matchesProxyTarget(event.URL, config.ProxyHost) {
 			return WebSocketDecision{
 				Verdict:  WebSocketVerdictBlock,
-				Reason:   fmt.Sprintf("WebSocket target bypasses proxy %s", g.config.ProxyHost),
+				Reason:   fmt.Sprintf("WebSocket target bypasses proxy %s", config.ProxyHost),
 				Original: event.URL,
 			}
 		}
 	}
 
-	g.stats.Allowed++
 	return WebSocketDecision{
 		Verdict:  WebSocketVerdictAllow,
 		Reason:   "canonical policy and proxy validation passed",

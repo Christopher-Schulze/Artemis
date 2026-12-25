@@ -51,11 +51,14 @@ func cmdSitemap(args []string) (exitCode int) {
 	discovery, err := scraper.DiscoverSitemapURLs(ctx, eng.HTTPClient(), fs.Arg(0), scraper.SitemapLimits{MaxDepth: *maxDepth, MaxSitemaps: *maxSitemaps, MaxURLs: *maxURLs})
 	if err != nil {
 		errf("sitemap: %v", err)
-		return 1
+		exitCode = 1
+		if len(discovery.URLs) == 0 {
+			return exitCode
+		}
 	}
 	if err := printLabeledJSON(os.Stdout, discovery, fs.Arg(0), "sitemap"); err != nil {
 		errf("sitemap output: %v", err)
 		return 1
 	}
-	return 0
+	return exitCode
 }

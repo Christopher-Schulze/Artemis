@@ -1,36 +1,49 @@
 package network
 
 import (
+	"context"
 	"time"
 
 	"github.com/Christopher-Schulze/Artemis/internal/random"
 )
 
-// TimingRandom is the random source required by request timing jitter.
-type TimingRandom interface {
-	Int64N(n int64) int64
+// The spread of request delays: normally distributed around the base, because a
+// fixed or an evenly spread delay is itself a sign of automation. They are constants
+// so that no configuration can switch the jitter off.
+const (
+	requestDelayBase  = 200 * time.Millisecond
+	requestDelaySigma = 50 * time.Millisecond
+	requestDelayLimit = 3 // draws beyond this many sigmas are drawn again
+)
+
+// NormalRandom draws from the standard normal distribution.
+type NormalRandom interface {
+	NormFloat64() float64
 }
 
-// RequestTimingJitter sleeps for a randomized duration in [min,max].
-func RequestTimingJitter(min, max time.Duration, rng TimingRandom) time.Duration {
-	if min < 0 {
-		min = 0
-	}
-	if max < min {
-		max = min
-	}
+// RequestDelayJitter draws the time that every request delay adds: 200 ms on
+// average, sigma 50 ms, always within 50 to 350 ms. A nil rng uses the secure source.
+func RequestDelayJitter(rng NormalRandom) time.Duration {
 	if rng == nil {
 		rng = random.Source{}
 	}
-	var d time.Duration
-	if max == min {
-		d = min
-	} else {
-		delta := max - min
-		d = min + time.Duration(rng.Int64N(int64(delta)+1))
+	for range 16 {
+		// The comparison also rejects NaN.
+		if draw := rng.NormFloat64(); draw >= -requestDelayLimit && draw <= requestDelayLimit {
+			return requestDelayBase + time.Duration(draw*float64(requestDelaySigma))
+		}
 	}
-	if d > 0 {
-		time.Sleep(d)
+	return requestDelayBase
+}
+
+// WaitRequestDelay waits for delay plus jitter, or until ctx ends.
+func WaitRequestDelay(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(max(delay, 0) + RequestDelayJitter(nil))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-	return d
 }

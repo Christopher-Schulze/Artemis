@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/Christopher-Schulze/Artemis/network"
 )
 
 // rateGate enforces a minimum interval between requests without a background
@@ -35,12 +37,8 @@ func (g *rateGate) wait(ctx context.Context) error {
 		return nil
 	}
 	g.mu.Unlock()
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	select {
-	case <-t.C:
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := network.WaitRequestDelay(ctx, wait); err != nil {
+		return err
 	}
 	g.mu.Lock()
 	now := time.Now()

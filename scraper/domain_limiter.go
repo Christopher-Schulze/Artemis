@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	"github.com/Christopher-Schulze/Artemis/network"
 )
 
 // DomainRateLimiter enforces per-host request spacing with impact halving.
@@ -49,7 +51,7 @@ func (l *DomainRateLimiter) Wait(host string) {
 	}
 	l.mu.Unlock()
 	if waitFor > 0 {
-		time.Sleep(waitFor)
+		time.Sleep(waitFor + network.RequestDelayJitter(nil))
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

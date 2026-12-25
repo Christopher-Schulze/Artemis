@@ -117,14 +117,6 @@ func TestNoPreDOMInjectionMarker(t *testing.T) {
 	}
 }
 
-func TestRequestTimingJitter(t *testing.T) {
-	start := time.Now()
-	network.RequestTimingJitter(5*time.Millisecond, 15*time.Millisecond, nil)
-	if time.Since(start) < 5*time.Millisecond {
-		t.Fatal("jitter too short")
-	}
-}
-
 func TestDNSProxyConsistency(t *testing.T) {
 	g := network.Netguard{BlockPrivate: true}
 	if g.Allow("http://127.0.0.1/") == nil {

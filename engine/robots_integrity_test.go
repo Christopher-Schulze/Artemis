@@ -117,7 +117,7 @@ func TestConfiguredRobotsDelayAndSessionCancellationOwnRealFetches(t *testing.T)
 		t.Fatal(err)
 	}
 	closeTestResource(t, "second", page.Close)
-	if elapsed := time.Since(started); elapsed < 175*time.Millisecond {
+	if elapsed := time.Since(started); elapsed < 240*time.Millisecond {
 		t.Fatalf("crawl admission ignored delay: %s", elapsed)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
@@ -127,6 +127,33 @@ func TestConfiguredRobotsDelayAndSessionCancellationOwnRealFetches(t *testing.T)
 	}
 	if pageHits.Load() != 2 || engine.SessionUsage().Concurrent != 0 {
 		t.Fatalf("cancelled delay emitted/leaked lease: hits=%d usage=%+v", pageHits.Load(), engine.SessionUsage())
+	}
+}
+
+// Without a crawl delay a crawler still spaces its requests to one origin.
+func TestCrawlerRequestsAreSpacedWithoutACrawlDelay(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, "User-agent: *\nAllow: /\n")
+	}))
+	defer server.Close()
+	config := testConfig(server)
+	config.ObeyRobots = true
+	engine, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, "engine", engine.Close)
+	var last time.Time
+	for _, path := range []string{"/first", "/second"} {
+		page, err := engine.Fetch(t.Context(), server.URL+path, FetchOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeTestResource(t, path, page.Close)
+		if elapsed := time.Since(last); elapsed < 50*time.Millisecond {
+			t.Fatalf("requests followed each other after %v", elapsed)
+		}
+		last = time.Now()
 	}
 }
 

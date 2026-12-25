@@ -181,10 +181,8 @@ func (f *StaticDetailFetcher) FetchDetail(ctx context.Context, rawURL string, op
 	var lastErr error
 	for attempt := 0; attempt <= f.maxRetries; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-time.After(f.retryDelay):
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			if err := network.WaitRequestDelay(ctx, f.retryDelay); err != nil {
+				return nil, err
 			}
 		}
 
