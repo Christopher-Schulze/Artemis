@@ -322,3 +322,18 @@ func RedactAuthenticationText(text string, secrets ...[]byte) string {
 	}
 	return scrubber.Redact(text)
 }
+
+// domainAllowed reports whether domain is an allowed one or below it.
+func domainAllowed(domain string, allowed []string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	for _, a := range allowed {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" {
+			continue
+		}
+		if d == a || strings.HasSuffix(d, "."+a) {
+			return true
+		}
+	}
+	return false
+}

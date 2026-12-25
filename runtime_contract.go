@@ -618,6 +618,9 @@ func (a *Agent) CreateSessionForProfile(ctx context.Context, req profile.OpenSes
 		active: true, pages: make(map[string]*engine.Page),
 		managed: true, profileID: string(req.ProfileID),
 	}
+	if req.Class == profile.ProfilePersistent {
+		session.profileBrowser = &profileChromium{dir: rs.DataDir}
+	}
 	storeErr := a.sessions.PutIfBelow(session, maxSessions)
 	if storeErr != nil {
 		a.mu.Unlock()
@@ -1094,7 +1097,12 @@ func (a *Agent) Health() Health {
 			chromiumHealth.Healthy = a.chromiumBrowser.Healthy()
 			chromiumHealth.Detail = "owned CDP browser"
 		}
+		shared := a.chromiumBrowser != nil
 		a.chromiumMu.Unlock()
+		if running, healthy := a.profileBrowsers(); running && chromiumHealth.State == SupportSupported {
+			chromiumHealth.Healthy = healthy && (chromiumHealth.Healthy || !shared)
+			chromiumHealth.Detail = "owned CDP browser"
+		}
 	}
 	return Health{
 		State: state, Sessions: a.sessions.Len(),
@@ -1102,6 +1110,23 @@ func (a *Agent) Health() Health {
 		Chromium:     chromiumHealth,
 		ActionPolicy: policy.Health(),
 	}
+}
+
+// profileBrowsers reports whether a persistent profile runs a browser and whether all of
+// them are alive.
+func (a *Agent) profileBrowsers() (running, healthy bool) {
+	healthy = true
+	for _, session := range a.sessions.List() {
+		if session.profileBrowser == nil {
+			continue
+		}
+		session.profileBrowser.mu.Lock()
+		if browser := session.profileBrowser.browser; browser != nil {
+			running, healthy = true, healthy && browser.Healthy()
+		}
+		session.profileBrowser.mu.Unlock()
+	}
+	return running, healthy
 }
 
 // CapabilitySnapshot returns the release registry beside live dependency state.

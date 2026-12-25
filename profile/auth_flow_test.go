@@ -108,3 +108,19 @@ func TestAuthenticatorDoesNotSubstituteCredentialsForWebBotAuth(t *testing.T) {
 		t.Fatalf("webbot auth outcome=%+v err=%v", outcome, err)
 	}
 }
+
+func TestDomainAllowed(t *testing.T) {
+	allowed := []string{"turbomed.de", "example.com"}
+	if !domainAllowed("turbomed.de", allowed) {
+		t.Fatal("exact match failed")
+	}
+	if !domainAllowed("app.turbomed.de", allowed) {
+		t.Fatal("subdomain match failed")
+	}
+	if domainAllowed("evil.de", allowed) {
+		t.Fatal("non-allowed domain passed")
+	}
+	if domainAllowed("notturbomed.de", allowed) {
+		t.Fatal("suffix-only domain passed")
+	}
+}

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Christopher-Schulze/Artemis/bridge"
+	"github.com/Christopher-Schulze/Artemis/bridge/actions"
 	"github.com/Christopher-Schulze/Artemis/profile"
 )
 
@@ -75,9 +77,12 @@ func (s *Session) refuseCredential(scope profile.BrowserSessionScope, reason err
 	return reason
 }
 
-// Login fills and submits the login form of an open Chromium page with the
-// credential that the session's profile holds for domain. The page must belong to
-// that domain. A second factor is reported as mfa_required and stays with the user.
+// Login makes sure that an open Chromium page is logged in at domain, to which the page
+// must belong. A page that asks for a password is filled and submitted with the
+// credential that the session's profile holds. Any other page is loaded again first,
+// because its content can be older than the session: if the site still knows the user,
+// no credential is used. A second factor is reported as mfa_required and stays with the
+// user.
 func (s *Session) Login(ctx context.Context, pageID, domain, purpose string) (profile.AuthenticationOutcome, *TaskError) {
 	var none profile.AuthenticationOutcome
 	if strings.TrimSpace(domain) == "" || strings.TrimSpace(purpose) == "" {
@@ -117,13 +122,24 @@ func (s *Session) Login(ctx context.Context, pageID, domain, purpose string) (pr
 	if err != nil {
 		return none, newTaskError(TaskErrorPolicyDenied, "login", s.refuseCredential(scope, err))
 	}
-	authorize, err := s.credentialEffect(execCtx, pageID, scope)
-	if err != nil {
-		return none, classifyTaskError("login", err)
-	}
 	executor, err := profile.NewBrowserLoginExecutor(page.page, selectors)
 	if err != nil {
 		return none, classifyTaskError("login", err)
+	}
+	evidence, err := s.existingSession(execCtx, page, pageLease, executor, domain)
+	if err != nil {
+		return none, classifyTaskError("login", errors.Join(err, executor.Close()))
+	}
+	if evidence.Verified() {
+		outcome := profile.AuthenticationOutcome{Status: profile.AuthStatusAuthenticated, Reason: "session_valid", ProfileName: s.profileID, Domain: domain, Evidence: evidence}
+		if err := executor.Close(); err != nil {
+			return outcome, classifyTaskError("login", err)
+		}
+		return outcome, nil
+	}
+	authorize, err := s.credentialEffect(execCtx, pageID, scope)
+	if err != nil {
+		return none, classifyTaskError("login", errors.Join(err, executor.Close()))
 	}
 	authenticator := profile.Authenticator{Store: store, Executor: executor, Authorize: authorize, Policy: profile.AuthenticationPolicy{
 		AllowedDomains: []string{domain}, AllowedModes: []profile.AuthenticationMode{profile.AuthModeProvidedCredentials}, AllowMFA: true,
@@ -135,4 +151,24 @@ func (s *Session) Login(ctx context.Context, pageID, domain, purpose string) (pr
 		return outcome, classifyTaskError("login", err)
 	}
 	return outcome, nil
+}
+
+// existingSession loads a page without a login form again and reads whether the site
+// still knows the user. A page that asks for a code keeps its state.
+func (s *Session) existingSession(ctx context.Context, page *ownedChromiumPage, lease *bridge.PageLease, executor *profile.BrowserLoginExecutor, domain string) (profile.AuthEvidence, error) {
+	evidence, err := executor.ExistingSession(ctx, domain)
+	if err != nil || !evidence.LoginFormGone || evidence.MFAPending {
+		return profile.AuthEvidence{}, err
+	}
+	address, err := page.page.CurrentURL(ctx)
+	if err != nil {
+		return profile.AuthEvidence{}, err
+	}
+	if err := s.owner.authorizeBrowserRequest(ctx, bridge.PolicyRequest{Action: "navigate", URL: address, Method: "GET"}); err != nil {
+		return profile.AuthEvidence{}, err
+	}
+	if outcome := page.actions.ExecuteLeased(actions.Request{Kind: actions.KindNavigate, URL: address}, lease); !outcome.Success {
+		return profile.AuthEvidence{}, fmt.Errorf("load the page again: %s", outcome.Error)
+	}
+	return executor.ExistingSession(ctx, domain)
 }

@@ -167,7 +167,7 @@ func (s *Session) OpenHandoff(openToken string) (string, *TaskError) {
 	if page == nil {
 		return "", newTaskError(TaskErrorPageNotFound, "handoff", fmt.Errorf("unknown page %q", entry.pageID))
 	}
-	browser, err := s.owner.ownedChromium()
+	browser, err := s.chromiumBrowser()
 	if err != nil {
 		return "", classifyTaskError("handoff", err)
 	}

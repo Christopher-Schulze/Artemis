@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Christopher-Schulze/Artemis/bridge"
@@ -51,7 +52,24 @@ func (a *Agent) ownedChromium() (*bridge.ChromiumBrowser, error) {
 		}
 		return a.chromiumBrowser, nil
 	}
+	browser, cancel, err := launchChromium(config, "", config.MaxSessions*config.MaxTabs)
+	if err != nil {
+		a.chromiumStartErr = err
+		return nil, err
+	}
+	a.chromiumBrowser = browser
+	a.chromiumCancel = cancel
+	a.chromiumStartErr = nil
+	return browser, nil
+}
+
+// launchChromium starts one owned browser. An empty profileDir gives it a directory
+// that ends with it.
+func launchChromium(config AgentConfig, profileDir string, maxPages int) (*bridge.ChromiumBrowser, context.CancelFunc, error) {
 	launch := *config.Chromium
+	if profileDir != "" {
+		launch.UserDataDir = profileDir
+	}
 	launch.NetworkPolicy = &config.PolicyConfig
 	launch.DisableAdBlock = config.DisableAdBlock
 	if config.AdBlock != nil {
@@ -68,16 +86,61 @@ func (a *Agent) ownedChromium() (*bridge.ChromiumBrowser, error) {
 	browser, err := bridge.LaunchChromium(browserCtx, launch)
 	if err != nil {
 		cancel()
-		a.chromiumStartErr = err
-		return nil, newTaskError(TaskErrorCapabilityUnavailable, "chromium_launch", fmt.Errorf("install/configure a compatible Chrome executable: %w", err))
+		return nil, nil, newTaskError(TaskErrorCapabilityUnavailable, "chromium_launch", fmt.Errorf("install/configure a compatible Chrome executable: %w", err))
 	}
-	if err := browser.SetMaxPages(config.MaxSessions * config.MaxTabs); err != nil {
+	if err := browser.SetMaxPages(maxPages); err != nil {
+		closeErr := browser.Close()
 		cancel()
-		return nil, errors.Join(err, browser.Close())
+		return nil, nil, errors.Join(err, closeErr)
 	}
-	a.chromiumBrowser = browser
-	a.chromiumCancel = cancel
-	a.chromiumStartErr = nil
+	return browser, cancel, nil
+}
+
+// profileChromium is the browser of a persistent profile. Its data directory belongs to
+// one process, so the session owns the browser and keeps it until it ends.
+type profileChromium struct {
+	mu      sync.Mutex
+	dir     string
+	browser *bridge.ChromiumBrowser
+	cancel  context.CancelFunc
+}
+
+func (p *profileChromium) close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.browser == nil {
+		return nil
+	}
+	err := p.browser.Close()
+	p.cancel()
+	p.browser, p.cancel = nil, nil
+	return err
+}
+
+// chromiumBrowser returns the browser that holds the pages of the session: the shared
+// one, or the own one of a persistent profile.
+func (s *Session) chromiumBrowser() (*bridge.ChromiumBrowser, error) {
+	if s.profileBrowser == nil {
+		return s.owner.ownedChromium()
+	}
+	config := s.owner.Config()
+	if config.Chromium == nil {
+		return nil, newTaskError(TaskErrorCapabilityUnavailable, "chromium", fmt.Errorf("chromium control is not configured"))
+	}
+	own := s.profileBrowser
+	own.mu.Lock()
+	defer own.mu.Unlock()
+	if own.browser != nil {
+		if !own.browser.Healthy() {
+			return nil, newTaskError(TaskErrorBrowserCrash, "chromium", own.browser.Err())
+		}
+		return own.browser, nil
+	}
+	browser, cancel, err := launchChromium(config, own.dir, config.MaxTabs)
+	if err != nil {
+		return nil, err
+	}
+	own.browser, own.cancel = browser, cancel
 	return browser, nil
 }
 
@@ -153,13 +216,18 @@ func (s *Session) newChromiumPage(ctx context.Context, targetURL string, state a
 	if err := s.owner.authorizeBrowserRequest(ctx, bridge.PolicyRequest{Action: "navigate", URL: targetURL, Method: "GET"}); err != nil {
 		return nil, err
 	}
-	browser, err := s.owner.ownedChromium()
+	browser, err := s.chromiumBrowser()
 	if err != nil {
 		return nil, err
 	}
 	s.chromiumMu.Lock()
 	if s.chromiumContext == nil {
-		s.chromiumContext, err = browser.NewContext(ctx)
+		if s.profileBrowser != nil {
+			// Only the default context is stored in the data directory.
+			s.chromiumContext, err = browser.DefaultContext()
+		} else {
+			s.chromiumContext, err = browser.NewContext(ctx)
+		}
 		if err != nil {
 			s.chromiumMu.Unlock()
 			return nil, err
@@ -435,6 +503,9 @@ func (s *Session) closeChromiumPages() error {
 	}
 	if owner != nil {
 		err = errors.Join(err, owner.Close())
+	}
+	if s.profileBrowser != nil {
+		err = errors.Join(err, s.profileBrowser.close())
 	}
 	return err
 }

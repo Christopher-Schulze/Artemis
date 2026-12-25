@@ -37,6 +37,9 @@ type loginBaseline struct {
 // loginSettle bounds how long a submitted login may take to show its result.
 const loginSettle = 10 * time.Second
 
+// sessionSettle bounds how long an existing session may take to become visible.
+const sessionSettle = 3 * time.Second
+
 const mfaFieldSelector = `input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[name*="2fa" i],input[name="code" i]`
 
 func NewBrowserLoginExecutor(page *bridge.Page, selectors LoginSelectors) (*BrowserLoginExecutor, error) {
@@ -229,6 +232,44 @@ func (e *BrowserLoginExecutor) SubmitMFA(ctx context.Context, code string) error
 	}
 	e.mfaSubmitted = true
 	return nil
+}
+
+// ExistingSession reads whether the page of domain already shows a logged-in user. A
+// cookie alone proves nothing here, because a site also sets cookies for guests. It
+// waits a moment for a page that builds its content late.
+func (e *BrowserLoginExecutor) ExistingSession(ctx context.Context, domain string) (AuthEvidence, error) {
+	settled := time.Now().Add(sessionSettle)
+	for {
+		var page struct {
+			Host     string `json:"host"`
+			Hostname string `json:"hostname"`
+			Ready    bool   `json:"ready"`
+			Status   int    `json:"status"`
+		}
+		if err := e.evaluate(ctx, `(() => { const navigation = performance.getEntriesByType("navigation")[0]; return {host: location.host, hostname: location.hostname, ready: document.readyState === "complete", status: (navigation && navigation.responseStatus) || 0}; })()`, &page); err != nil {
+			return AuthEvidence{}, err
+		}
+		evidence, _, err := e.authenticationState(ctx, nil)
+		if err != nil {
+			return evidence, err
+		}
+		evidence.CookieNames = nil
+		domain = strings.TrimSpace(domain)
+		if !strings.EqualFold(domain, page.Hostname) && !strings.EqualFold(domain, page.Host) || page.Status >= 400 {
+			evidence.AuthenticatedSignals = nil
+		}
+		if evidence.MFAPending, err = e.MFAFieldVisible(ctx, nil); err != nil {
+			return evidence, err
+		}
+		if page.Ready && (!evidence.LoginFormGone || evidence.MFAPending || evidence.Verified()) || time.Now().After(settled) {
+			return evidence, nil
+		}
+		select {
+		case <-ctx.Done():
+			return evidence, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // VerifyAuthenticated reads whether the page shows a logged-in user. After a

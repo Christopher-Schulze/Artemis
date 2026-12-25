@@ -130,6 +130,7 @@ type Session struct {
 	pageSeq         uint64
 	managed         bool
 	profileID       string
+	profileBrowser  *profileChromium
 	chromiumMu      sync.Mutex
 	chromiumContext *bridge.BrowserContext
 	chromiumPages   map[string]*ownedChromiumPage
