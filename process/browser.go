@@ -625,16 +625,20 @@ func (b *Browser) reapHelpers() {
 	b.mu.RLock()
 	closing := b.closing
 	b.mu.RUnlock()
-	if closing {
-		deadline := time.Now().Add(min(b.shutdown/2, helperExitWait))
-		for ProcessGroupAlive(b.cmd.Process) && time.Now().Before(deadline) {
-			time.Sleep(20 * time.Millisecond)
+	ended := func(within time.Duration) bool {
+		for deadline := time.Now().Add(within); ProcessGroupAlive(b.cmd.Process); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				return false
+			}
 		}
-		if !ProcessGroupAlive(b.cmd.Process) {
-			return
-		}
+		return true
+	}
+	if closing && ended(min(b.shutdown/2, helperExitWait)) {
+		return
 	}
 	_ = SignalProcessGroup(b.cmd.Process, syscall.SIGKILL)
+	// A killed process needs a moment to end, and the profile is released next.
+	ended(helperExitWait)
 }
 
 // helperExitWait bounds how long a graceful close waits for helper processes.
@@ -710,6 +714,15 @@ func readEndpoint(path string) (string, error) {
 }
 
 // Endpoint returns the loopback browser WebSocket endpoint.
+func (b *Browser) PID() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.cmd == nil || b.cmd.Process == nil {
+		return 0
+	}
+	return b.cmd.Process.Pid
+}
+
 func (b *Browser) Endpoint() string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
