@@ -57,6 +57,7 @@ type NetworkRingBuffer struct {
 	head int
 	full bool
 	byID map[string]int // requestId -> buffer index for O(1) lookup
+	ringCounter
 }
 
 // NewNetworkRingBuffer creates a ring buffer with the given capacity.
@@ -87,6 +88,7 @@ func (r *NetworkRingBuffer) Push(ev NetworkEvent) {
 	if r.full && r.buf[r.head].RequestID != "" {
 		delete(r.byID, r.buf[r.head].RequestID)
 	}
+	r.wrote(r.full)
 	r.buf[r.head] = ev
 	if ev.RequestID != "" {
 		r.byID[ev.RequestID] = r.head

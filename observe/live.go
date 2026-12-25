@@ -231,6 +231,14 @@ func (c *LiveCollector) RecordNetwork(event NetworkEvent) {
 	c.network.Push(event)
 }
 
+// RingCounts returns the accounting of the console and the network tail.
+func (c *LiveCollector) RingCounts() (console, network RingCounts) {
+	if c == nil {
+		return RingCounts{}, RingCounts{}
+	}
+	return c.console.Counts(), c.network.buffer.Counts()
+}
+
 // ConsoleErrorCount returns the buffered console errors and uncaught
 // exceptions of the page.
 func (c *LiveCollector) ConsoleErrorCount() int {

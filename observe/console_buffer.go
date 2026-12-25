@@ -77,6 +77,7 @@ type ConsoleRingBuffer struct {
 	buf  []ConsoleEntry
 	head int
 	full bool
+	ringCounter
 }
 
 // NewConsoleRingBuffer creates a new console ring buffer with the
@@ -100,6 +101,7 @@ func (r *ConsoleRingBuffer) Push(entry ConsoleEntry) {
 	if entry.Timestamp.IsZero() {
 		entry.Timestamp = time.Now()
 	}
+	r.wrote(r.full)
 	r.buf[r.head] = entry
 	r.head++
 	if r.head >= r.cap {
