@@ -54,6 +54,7 @@ type WorkflowStep struct {
 	Value        string           `json:"value,omitempty"`
 	Param        string           `json:"param,omitempty"`
 	Key          string           `json:"key,omitempty"`
+	ClickCount   int              `json:"clickCount,omitempty"`
 	Outcome      *WorkflowOutcome `json:"outcome,omitempty"`
 	Compensation string           `json:"compensation,omitempty"`
 }
@@ -193,6 +194,9 @@ func ValidateWorkflow(def WorkflowDefinition, inputs map[string]WorkflowInput) e
 func validateWorkflowStep(def WorkflowDefinition, params map[string]WorkflowParam, step WorkflowStep) error {
 	if !workflowActions[step.Action] {
 		return fmt.Errorf("action %q not allowed in workflows", step.Action)
+	}
+	if step.ClickCount < 0 || step.ClickCount > 2 || (step.ClickCount != 0 && step.Action != actions.KindClick) {
+		return errors.New("click count applies to click and is 1 or 2")
 	}
 	switch step.Action {
 	case actions.KindNavigate:
@@ -562,7 +566,7 @@ func (s *Session) workflowCredentials(def WorkflowDefinition, inputs map[string]
 // dispatchWorkflowStep builds the canonical action and runs it. Credential
 // values exist only inside the lease callback.
 func (s *Session) dispatchWorkflowStep(ctx context.Context, pageID string, epoch uint64, target bridgeobserve.Node, step WorkflowStep, inputs map[string]WorkflowInput, purpose string, store *profile.CredentialStore) (actions.Outcome, error) {
-	request := actions.Request{Kind: step.Action, Ref: target.Ref, URL: step.URL, Key: step.Key}
+	request := actions.Request{Kind: step.Action, Ref: target.Ref, URL: step.URL, Key: step.Key, ClickCount: step.ClickCount}
 	if target.Ref == "" {
 		epoch = 0
 	}

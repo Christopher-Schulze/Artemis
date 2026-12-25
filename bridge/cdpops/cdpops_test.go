@@ -4,17 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
 
 type cdpopsTestCaller struct {
 	calls      []string
+	params     []any
 	failMethod string
 }
 
-func (c *cdpopsTestCaller) Call(_ context.Context, method string, _ any, result any) error {
+func (c *cdpopsTestCaller) Call(_ context.Context, method string, params any, result any) error {
 	c.calls = append(c.calls, method)
+	c.params = append(c.params, params)
 	if method == c.failMethod {
 		return fmt.Errorf("forced CDP failure for %s", method)
 	}
@@ -422,10 +425,26 @@ func TestPointerClick(t *testing.T) {
 // TestPointerDoubleClick verifies double-click
 // (mouse/touch events).
 func TestPointerDoubleClick(t *testing.T) {
-	d := NewPointerDispatcher(newCDPOpsTestCaller())
-	err := d.DoubleClick(100, 200)
-	if err != nil {
+	caller := newCDPOpsTestCaller()
+	if err := NewPointerDispatcher(caller).DoubleClick(100, 200); err != nil {
 		t.Fatalf("DoubleClick: %v", err)
+	}
+	var counts []int
+	for _, params := range caller.params {
+		encoded, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event struct {
+			ClickCount int `json:"clickCount"`
+		}
+		if err := json.Unmarshal(encoded, &event); err != nil {
+			t.Fatal(err)
+		}
+		counts = append(counts, event.ClickCount)
+	}
+	if !slices.Equal(counts, []int{1, 1, 2, 2}) {
+		t.Fatalf("click counts %v", counts)
 	}
 }
 

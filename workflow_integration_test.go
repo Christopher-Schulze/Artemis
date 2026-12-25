@@ -25,7 +25,7 @@ const workflowFormPage = `<!doctype html><title>Profile</title>
 <form id="profile" action="/save" onsubmit="event.preventDefault(); document.getElementById('result').textContent = 'Saved ' + document.getElementById('name').value + ' len' + document.getElementById('pw').value.length">
 <label>Name <input id="name" name="name"></label>
 <label>Password <input id="pw" name="pw" type="password"></label>
-<button type="submit">Save</button></form><p id="result"></p>`
+<button type="submit">Save</button></form><button type="button" ondblclick="document.getElementById('result').textContent += 'opened '">Open</button><p id="result"></p>`
 
 func workflowServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -69,6 +69,46 @@ func reload(t *testing.T, session *Session, pageID, target string) {
 	t.Helper()
 	if outcome, taskErr := session.ActChromiumPage(t.Context(), pageID, 0, actions.Request{Kind: actions.KindNavigate, URL: target}); taskErr != nil || !outcome.Success {
 		t.Fatalf("navigate %s: %+v %v", target, outcome, taskErr)
+	}
+}
+
+// A recorded double click replays as one, not as a single click.
+func TestWorkflowReplaysADoubleClick(t *testing.T) {
+	server := workflowServer(t)
+	session, err := startAdBlockAgent(t, server, nil, false).CreateSession("workflow-double-click")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageID, _, taskErr := session.OpenChromiumPage(t.Context(), server.URL)
+	if taskErr != nil {
+		t.Fatal(taskErr)
+	}
+	if taskErr := session.StartWorkflowRecording(pageID, "operator", "open", observe.DefaultWorkflowCaptureConfig()); taskErr != nil {
+		t.Fatal(taskErr)
+	}
+	ref, epoch := workflowNode(t, session, pageID, "button", "Open")
+	if outcome, taskErr := session.ActChromiumPage(t.Context(), pageID, epoch, actions.Request{Kind: actions.KindClick, Ref: ref, ClickCount: 2}); taskErr != nil || !outcome.Success {
+		t.Fatalf("double click: %+v %v", outcome, taskErr)
+	}
+	recording, taskErr := session.StopWorkflowRecording(pageID)
+	if taskErr != nil {
+		t.Fatal(taskErr)
+	}
+	def, err := WorkflowFromRecording(recording, []string{server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	def.Steps[0].Compensation = "none needed"
+	reload(t, session, pageID, server.URL)
+	run, taskErr := session.RunWorkflow(t.Context(), pageID, def, nil, WorkflowRunOptions{})
+	if text := pageText(t, session, pageID); taskErr != nil || !run.Success || strings.Count(text, "opened") != 1 {
+		t.Fatalf("replay: %+v %v, page %q", run, taskErr, text)
+	}
+	for _, count := range []int{-1, 3} {
+		def.Steps[0].ClickCount = count
+		if err := ValidateWorkflow(def, nil); err == nil {
+			t.Fatalf("click count %d accepted", count)
+		}
 	}
 }
 

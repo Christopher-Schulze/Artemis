@@ -113,9 +113,25 @@ func (r *Runtime) movePointer(ctx context.Context, point input.MousePoint) error
 	return nil
 }
 
-// pressAndRelease presses at press, holds and always releases at release.
-func (r *Runtime) pressAndRelease(ctx context.Context, press, release input.MousePoint, button cdpops.MouseButton, hold time.Duration) error {
-	if err := r.pointer.DispatchMouseContext(ctx, cdpops.MouseEvent{EventType: "mousePressed", X: press.X, Y: press.Y, Button: button, ClickCount: 1}); err != nil {
+// pressAndRelease clicks once or twice at one point: it presses at press, holds and
+// always releases at release. The browser counts a second click only when its
+// events say 2, and the first one must say 1.
+func (r *Runtime) pressAndRelease(ctx context.Context, press, release input.MousePoint, button cdpops.MouseButton, clicks int, hold, gap time.Duration) error {
+	for click := 1; click <= max(clicks, 1); click++ {
+		if click > 1 {
+			if err := sleepContext(ctx, gap); err != nil {
+				return err
+			}
+		}
+		if err := r.pressOnce(ctx, press, release, button, click, hold); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) pressOnce(ctx context.Context, press, release input.MousePoint, button cdpops.MouseButton, click int, hold time.Duration) error {
+	if err := r.pointer.DispatchMouseContext(ctx, cdpops.MouseEvent{EventType: "mousePressed", X: press.X, Y: press.Y, Button: button, ClickCount: click}); err != nil {
 		return err
 	}
 	holdErr := sleepContext(ctx, hold)
@@ -124,13 +140,13 @@ func (r *Runtime) pressAndRelease(ctx context.Context, press, release input.Mous
 		releaseCtx, cancel = cleanupContext(ctx)
 	}
 	defer cancel()
-	releaseErr := r.pointer.DispatchMouseContext(releaseCtx, cdpops.MouseEvent{EventType: "mouseReleased", X: release.X, Y: release.Y, Button: button, ClickCount: 1})
+	releaseErr := r.pointer.DispatchMouseContext(releaseCtx, cdpops.MouseEvent{EventType: "mouseReleased", X: release.X, Y: release.Y, Button: button, ClickCount: click})
 	return errors.Join(holdErr, releaseErr)
 }
 
 // humanClick follows the spec click sequence: Bezier approach with frame
 // timing, pre-click delay, press at an offset target, hold, jittered release.
-func (r *Runtime) humanClick(ctx context.Context, x, y float64, button cdpops.MouseButton, profile *HumanProfile) error {
+func (r *Runtime) humanClick(ctx context.Context, x, y float64, button cdpops.MouseButton, clicks int, profile *HumanProfile) error {
 	rng := profile.random()
 	sequence := input.GenerateClickSequence(r.pointerPosition(), input.MousePoint{X: x, Y: y}, input.DefaultClickSequenceConfig(), rng)
 	var path []input.MousePoint
@@ -160,7 +176,11 @@ func (r *Runtime) humanClick(ctx context.Context, x, y float64, button cdpops.Mo
 	if err := sleepContext(ctx, preClick); err != nil {
 		return err
 	}
-	return r.pressAndRelease(ctx, sequence.TargetPoint, sequence.ReleasePoint, button, sequence.HoldDuration)
+	gap := time.Duration(0)
+	if clicks == 2 {
+		gap = 60*time.Millisecond + time.Duration(rng.Intn(int(60*time.Millisecond)))
+	}
+	return r.pressAndRelease(ctx, sequence.TargetPoint, sequence.ReleasePoint, button, clicks, sequence.HoldDuration, gap)
 }
 
 // humanKeys expands text into keystrokes (with corrected typos) and delays.

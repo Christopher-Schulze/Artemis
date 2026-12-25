@@ -164,9 +164,9 @@ func (d *PointerDispatcher) DoubleClick(x, y float64) error {
 }
 
 func (d *PointerDispatcher) DoubleClickContext(ctx context.Context, x, y float64) error {
-	for range 2 {
+	for click := 1; click <= 2; click++ {
 		for _, eventType := range []string{"mousePressed", "mouseReleased"} {
-			if err := d.DispatchMouseContext(ctx, MouseEvent{Type: MouseButtonLeft, EventType: eventType, X: x, Y: y, Button: MouseButtonLeft, ClickCount: 2}); err != nil {
+			if err := d.DispatchMouseContext(ctx, MouseEvent{Type: MouseButtonLeft, EventType: eventType, X: x, Y: y, Button: MouseButtonLeft, ClickCount: click}); err != nil {
 				return err
 			}
 		}

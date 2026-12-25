@@ -128,6 +128,8 @@ type recordedArgs struct {
 	URL  string       `json:"url,omitempty"`
 	Key  string       `json:"key,omitempty"`
 	Text string       `json:"text,omitempty"`
+	// Clicks is 2 for a double click.
+	Clicks int `json:"clickCount,omitempty"`
 	// Sensitive marks input into a password field.
 	Sensitive bool `json:"sensitive,omitempty"`
 }
@@ -145,7 +147,7 @@ type recordedResult struct {
 // recordAction appends one owned record; the returned error is reported on
 // the outcome, the action itself has already happened.
 func recordAction(ctx context.Context, recorder *observe.WorkflowCaptureRecorder, before, after bridgeobserve.Snapshot, request actions.Request, outcome actions.Outcome, started time.Time) error {
-	args := recordedArgs{Kind: request.Kind, Ref: request.Ref, URL: request.URL, Key: request.Key}
+	args := recordedArgs{Kind: request.Kind, Ref: request.Ref, URL: request.URL, Key: request.Key, Clicks: request.ClickCount}
 	if request.Text != "" || request.Value != "" {
 		args.Text = "[redacted]"
 	}
@@ -193,7 +195,7 @@ func WorkflowFromRecording(recording *observe.WorkflowRecording, origins []strin
 		if !result.Success || !workflowActions[args.Kind] {
 			continue
 		}
-		step := WorkflowStep{Action: args.Kind, URL: args.URL, Key: args.Key}
+		step := WorkflowStep{Action: args.Kind, URL: args.URL, Key: args.Key, ClickCount: args.Clicks}
 		if args.Ref != "" {
 			target, err := recordedTarget(action, args.Ref)
 			if err != nil {

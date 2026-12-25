@@ -128,6 +128,9 @@ type Request struct {
 	FormIntent       *formactions.FormIntent `json:"formIntent,omitempty"`
 	// Button selects the click button (left, right, middle); empty is left.
 	Button string `json:"button,omitempty"`
+	// ClickCount is 2 for a double click; empty or 1 is a single click. The
+	// second click lands on the same point, whatever the first one put there.
+	ClickCount int `json:"clickCount,omitempty"`
 	// Human executes click, type and scroll with human-like real CDP input.
 	Human *HumanProfile `json:"human,omitempty"`
 	// Pointer is an explicit visual fallback: click or hover at a top-level
@@ -620,6 +623,15 @@ func ValidateRequest(q Request) error {
 	if (q.Kind == KindNavigate || q.Kind == KindTabOpen) && q.URL == "" {
 		return errors.New("action: URL required")
 	}
+	if q.ClickCount != 0 && q.Kind != KindClick {
+		return errors.New("action: clickCount only applies to click")
+	}
+	if q.ClickCount < 0 || q.ClickCount > 2 {
+		return fmt.Errorf("action: clickCount must be 1 or 2, got %d", q.ClickCount)
+	}
+	if q.ClickCount == 2 && q.Button != "" && q.Button != string(cdpops.MouseButtonLeft) {
+		return errors.New("action: a double click uses the left button")
+	}
 	if q.Pointer != nil {
 		if q.Kind != KindClick && q.Kind != KindHover || q.Ref != "" || q.TargetRef != "" {
 			return errors.New("action: pointer targets apply only to click or hover without references")
@@ -821,7 +833,7 @@ func (r *Runtime) click(ctx context.Context, n bridgeobserve.Node, q Request, e 
 		return failedNow(e, FailureActionability, err.Error())
 	}
 	if q.Human != nil {
-		if err := r.humanClick(ctx, x, y, button, q.Human); err != nil {
+		if err := r.humanClick(ctx, x, y, button, q.ClickCount, q.Human); err != nil {
 			return failedNow(e, classifyContext(ctx, FailureProtocol), err.Error())
 		}
 		e.Postcondition = Postcondition{Type: "input_dispatch", Actual: "mouseReleased", Passed: true}
@@ -833,7 +845,7 @@ func (r *Runtime) click(ctx context.Context, n bridgeobserve.Node, q Request, e 
 	}
 	// Human clicks hold the button briefly — an instant press/release pair
 	// within the same millisecond is a synthetic signature.
-	if err := r.pressAndRelease(ctx, target, target, button, jitterDuration(45*time.Millisecond, 110*time.Millisecond)); err != nil {
+	if err := r.pressAndRelease(ctx, target, target, button, q.ClickCount, jitterDuration(45*time.Millisecond, 110*time.Millisecond), jitterDuration(60*time.Millisecond, 120*time.Millisecond)); err != nil {
 		return failedNow(e, classifyContext(ctx, FailureProtocol), err.Error())
 	}
 	e.Postcondition = Postcondition{Type: "input_dispatch", Actual: "mouseReleased", Passed: true}
@@ -863,14 +875,14 @@ func (r *Runtime) dispatchPointerTarget(ctx context.Context, q Request, e Eviden
 		return failedNow(e, FailureValidation, err.Error())
 	}
 	if q.Human != nil {
-		if err := r.humanClick(ctx, target.X, target.Y, button, q.Human); err != nil {
+		if err := r.humanClick(ctx, target.X, target.Y, button, q.ClickCount, q.Human); err != nil {
 			return failedNow(e, classifyContext(ctx, FailureProtocol), err.Error())
 		}
 	} else {
 		if err := r.movePointer(ctx, target); err != nil {
 			return failedNow(e, classifyContext(ctx, FailureProtocol), err.Error())
 		}
-		if err := r.pressAndRelease(ctx, target, target, button, jitterDuration(45*time.Millisecond, 110*time.Millisecond)); err != nil {
+		if err := r.pressAndRelease(ctx, target, target, button, q.ClickCount, jitterDuration(45*time.Millisecond, 110*time.Millisecond), jitterDuration(60*time.Millisecond, 120*time.Millisecond)); err != nil {
 			return failedNow(e, classifyContext(ctx, FailureProtocol), err.Error())
 		}
 	}
