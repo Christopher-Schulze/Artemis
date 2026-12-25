@@ -49,6 +49,7 @@ const (
 	CmdAdBlockWhitelist     Command = "adblock.whitelist"
 	CmdWorkflowRecord       Command = "workflow.record"
 	CmdWorkflowRun          Command = "workflow.run"
+	CmdSessionLogin         Command = "session.login"
 	CmdPageLease            Command = "page.lease"
 	CmdPageHandoff          Command = "page.handoff"
 	CmdChromiumVisual       Command = "chromium.visual"
@@ -64,7 +65,7 @@ func (command Command) Validate() error {
 		CmdPageEval, CmdPageDump, CmdPageClickByText, CmdPageType, CmdPageWaitIdle,
 		CmdPageAssert, CmdChromiumAct, CmdChromiumOpen, CmdChromiumObserve,
 		CmdChromiumQuery, CmdChromiumClose, CmdStream, CmdCancel, CmdTokenRotate,
-		CmdHeartbeat, CmdCapabilities, CmdVersion, CmdAdBlockWhitelist, CmdWorkflowRecord, CmdWorkflowRun,
+		CmdHeartbeat, CmdCapabilities, CmdVersion, CmdAdBlockWhitelist, CmdWorkflowRecord, CmdWorkflowRun, CmdSessionLogin,
 		CmdPageLease, CmdPageHandoff, CmdChromiumVisual, CmdChromiumVisualAct, CmdChromiumVisualGround, CmdPageExtract:
 		return nil
 	default:
@@ -269,8 +270,17 @@ type WorkflowRecordResult struct {
 	Definition *artemis.WorkflowDefinition `json:"definition,omitempty"`
 }
 
+// SessionLoginParams fills and submits the login form of an open Chromium page with
+// the credential that the session's profile holds for Domain. Purpose names why.
+type SessionLoginParams struct {
+	SessionID string `json:"sessionId"`
+	PageID    string `json:"pageId"`
+	Domain    string `json:"domain"`
+	Purpose   string `json:"purpose"`
+}
+
 // WorkflowRunParams runs a definition on a session Chromium page. Sensitive
-// inputs need a host credential store and are refused over the wire.
+// inputs name a credential of the session's own profile.
 type WorkflowRunParams struct {
 	SessionID  string                           `json:"sessionId"`
 	PageID     string                           `json:"pageId"`

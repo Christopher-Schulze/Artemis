@@ -147,7 +147,7 @@ func TestArtemisProfile_CredentialStoreDeniesInvalidInput(t *testing.T) {
 	}
 
 	// Baseline: ListCredentials returns summaries without passwords
-	summaries := store.ListCredentials("profile1")
+	summaries := listCredentials(t, store, "profile1")
 	if len(summaries) != 1 {
 		t.Fatalf("expected 1 summary, got %d", len(summaries))
 	}

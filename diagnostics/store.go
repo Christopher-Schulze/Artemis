@@ -90,9 +90,9 @@ var sessionRefPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // Closed value sets: diagnostics never retain caller-chosen strings, so a
 // token-shaped secret cannot enter the ledger through a reason or scope.
 var (
-	policyOperations = closedSet("navigation", "redirect", "subframe", "worker", "subresource", "websocket", "download", "proxy", "socket", "unknown")
-	policyTransports = closedSet("http", "https", "ws", "wss", "unknown", "other")
-	policyReasons    = closedSet("policy_match", "policy_match_proxied", "content_type_not_allowed", "dns_failed", "download_content_type_not_allowed", "download_too_large", "host_not_allowed", "invalid_download_size", "invalid_response_encoding", "invalid_target_kind", "invalid_url", "method_not_allowed", "non_destination_address", "non_public_address", "port_not_allowed", "request_body_length_unknown", "request_body_too_large", "response_body_too_large", "scheme_not_allowed", "unspecified", "other")
+	policyOperations = closedSet("navigation", "redirect", "subframe", "worker", "subresource", "websocket", "download", "proxy", "socket", "browser_session_authority", "unknown")
+	policyTransports = closedSet("http", "https", "ws", "wss", "cdp", "unknown", "other")
+	policyReasons    = closedSet("policy_match", "policy_match_proxied", "content_type_not_allowed", "dns_failed", "download_content_type_not_allowed", "download_too_large", "host_not_allowed", "invalid_download_size", "invalid_response_encoding", "invalid_target_kind", "invalid_url", "method_not_allowed", "non_destination_address", "non_public_address", "port_not_allowed", "request_body_length_unknown", "request_body_too_large", "response_body_too_large", "scheme_not_allowed", "fill_form", "submit", "session_lease_invalid", "credential_refused", "unspecified", "other")
 	resourceScopes   = closedSet("renderless", "chromium")
 )
 

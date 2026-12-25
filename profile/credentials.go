@@ -4,6 +4,7 @@
 package profile
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -117,10 +119,9 @@ func (l *CredentialLease) Close() {
 // CredentialStore is the AES-256-GCM encrypted credential store backed by
 // a JSON file in the browser data dir.
 //
-// The master key is 32 bytes (AES-256). In production it is resolved via
-// the host secret management; here it is
-// injected via NewCredentialStore so the store is testable without a
-// Keychain/TPM dependency.
+// The master key is 32 bytes (AES-256). OpenCredentialStore resolves it through a
+// KeySource. Every operation reads the file under a lock, so a running server and
+// the command line can share one store.
 type CredentialStore struct {
 	mu      sync.Mutex
 	key     []byte
@@ -135,14 +136,11 @@ func NewCredentialStore(path string, key []byte) (*CredentialStore, error) {
 		return nil, errors.New("credential store: key must be 32 bytes (AES-256)")
 	}
 	s := &CredentialStore{
-		key:     key,
+		key:     append([]byte(nil), key...),
 		path:    path,
 		records: make(map[string]*StoredCredential),
 	}
-	if err := s.load(); err != nil {
-		return nil, err
-	}
-	return s, nil
+	return s, s.locked(func() error { return nil })
 }
 
 // DefaultCredentialPath returns the browser credentials file path.
@@ -154,7 +152,37 @@ func DefaultCredentialPath() string {
 	return filepath.Join(home, ".artemis", "browser", "credentials.enc")
 }
 
+// locked runs fn on the current content of the file, which no other process
+// changes meanwhile.
+func (s *CredentialStore) locked(fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return withFileLock(s.path+".lock", func() error {
+		if err := s.load(); err != nil {
+			return err
+		}
+		return fn()
+	})
+}
+
+// withFileLock runs fn while no other process holds the lock file at path.
+func withFileLock(path string, fn func() error) (err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("credential store: mkdir: %w", err)
+	}
+	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- lock file beside the credential store.
+	if err != nil {
+		return fmt.Errorf("credential store: lock: %w", err)
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("credential store: lock: %w", err)
+	}
+	return fn()
+}
+
 func (s *CredentialStore) load() error {
+	s.records = make(map[string]*StoredCredential)
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -222,8 +250,15 @@ func (s *CredentialStore) save() (returnErr error) {
 	return nil
 }
 
+// credentialBinding ties a sealed password to its record, so that it cannot be
+// moved to another profile, domain or user in the file.
+func credentialBinding(r *StoredCredential) []byte {
+	binding, _ := json.Marshal([]string{r.ID, r.ProfileName, r.Domain, r.Username})
+	return binding
+}
+
 // encryptPassword seals the plaintext password with AES-256-GCM.
-func (s *CredentialStore) encryptPassword(plaintext string) ([]byte, []byte, error) {
+func (s *CredentialStore) encryptPassword(plaintext string, binding []byte) ([]byte, []byte, error) {
 	if len(plaintext) == 0 {
 		return nil, nil, errors.New("credential store: empty password")
 	}
@@ -239,12 +274,13 @@ func (s *CredentialStore) encryptPassword(plaintext string) ([]byte, []byte, err
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, nil, fmt.Errorf("credential store: nonce: %w", err)
 	}
-	ct := gcm.Seal(nil, nonce, []byte(plaintext), nil)
+	ct := gcm.Seal(nil, nonce, []byte(plaintext), binding)
 	return ct, nonce, nil
 }
 
 // decryptPassword opens an AES-256-GCM ciphertext.
-func (s *CredentialStore) decryptPassword(ct, nonce []byte) (string, error) {
+func (s *CredentialStore) decryptPassword(r *StoredCredential, binding []byte) (string, error) {
+	ct, nonce := r.Password, r.Nonce
 	if len(ct) == 0 || len(nonce) == 0 {
 		return "", errors.New("credential store: missing ciphertext or nonce")
 	}
@@ -256,7 +292,7 @@ func (s *CredentialStore) decryptPassword(ct, nonce []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("credential store: gcm: %w", err)
 	}
-	pt, err := gcm.Open(nil, nonce, ct, nil)
+	pt, err := gcm.Open(nil, nonce, ct, binding)
 	if err != nil {
 		return "", fmt.Errorf("credential store: decrypt: %w", err)
 	}
@@ -269,10 +305,6 @@ func (s *CredentialStore) StoreCredential(profileName, domain, username, passwor
 	if strings.TrimSpace(profileName) == "" || strings.TrimSpace(domain) == "" || strings.TrimSpace(username) == "" {
 		return "", errors.New("credential store: profile, domain, username required")
 	}
-	ct, nonce, err := s.encryptPassword(password)
-	if err != nil {
-		return "", err
-	}
 	id := uuid.NewString()
 	now := time.Now().UTC()
 	rec := &StoredCredential{
@@ -280,123 +312,172 @@ func (s *CredentialStore) StoreCredential(profileName, domain, username, passwor
 		ProfileName: profileName,
 		Domain:      domain,
 		Username:    username,
-		Password:    ct,
-		Nonce:       nonce,
 		Selectors:   selectors,
 		CreatedAt:   now,
 		LastUsedAt:  now,
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.records[id] = rec
-	if err := s.save(); err != nil {
-		delete(s.records, id)
+	var err error
+	if rec.Password, rec.Nonce, err = s.encryptPassword(password, credentialBinding(rec)); err != nil {
+		return "", err
+	}
+	if err := s.locked(func() error { s.records[id] = rec; return s.save() }); err != nil {
 		return "", err
 	}
 	return id, nil
 }
 
+// find returns a copy of the newest credential for (profile, domain).
+func (s *CredentialStore) find(profileName, domain string) (*StoredCredential, error) {
+	var found *StoredCredential
+	err := s.locked(func() error {
+		for _, r := range s.records {
+			if r.ProfileName == profileName && r.Domain == domain && (found == nil || r.CreatedAt.After(found.CreatedAt)) {
+				found = r
+			}
+		}
+		if found == nil {
+			return errors.New("credential store: not found")
+		}
+		return nil
+	})
+	return found, err
+}
+
+// LoginSelectors returns how the login form of a stored credential is found.
+func (s *CredentialStore) LoginSelectors(profileName, domain string) (LoginSelectors, error) {
+	record, err := s.find(profileName, domain)
+	if err != nil {
+		return LoginSelectors{}, err
+	}
+	return record.Selectors, nil
+}
+
+// openAny opens a password that is bound to its record, or one of the earlier format
+// that was not.
+func (s *CredentialStore) openAny(r *StoredCredential) (password string, bound bool, err error) {
+	if password, err = s.decryptPassword(r, credentialBinding(r)); err == nil {
+		return password, true, nil
+	}
+	password, unboundErr := s.decryptPassword(r, nil)
+	if unboundErr != nil {
+		return "", false, err
+	}
+	return password, false, nil
+}
+
+// contents reports how many credentials the store holds and whether the key opens
+// all of them.
+func (s *CredentialStore) contents() (count int, err error) {
+	err = s.locked(func() error {
+		count = len(s.records)
+		for _, r := range s.records {
+			if _, _, err := s.openAny(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return count, err
+}
+
+// reseal seals every password under key and binds it to its record. The file changes
+// only when all passwords open.
+func (s *CredentialStore) reseal(key []byte) error {
+	return s.locked(func() error {
+		target := &CredentialStore{key: append([]byte(nil), key...)}
+		changed := !bytes.Equal(key, s.key)
+		for _, r := range s.records {
+			password, bound, err := s.openAny(r)
+			if err != nil {
+				return err
+			}
+			changed = changed || !bound
+			if r.Password, r.Nonce, err = target.encryptPassword(password, credentialBinding(r)); err != nil {
+				return err
+			}
+		}
+		if !changed || len(s.records) == 0 {
+			return nil
+		}
+		return s.save()
+	})
+}
+
 // GetCredential returns the decrypted credential for (profile, domain)
 // (API).
 func (s *CredentialStore) GetCredential(profileName, domain string) (*StoredCredential, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, r := range s.records {
-		if r.ProfileName == profileName && r.Domain == domain {
-			pw, err := s.decryptPassword(r.Password, r.Nonce)
-			if err != nil {
-				return nil, "", err
-			}
-			copy := *r
-			copy.Password = append([]byte(nil), r.Password...)
-			copy.Nonce = append([]byte(nil), r.Nonce...)
-			return &copy, pw, nil
-		}
+	record, err := s.find(profileName, domain)
+	if err != nil {
+		return nil, "", err
 	}
-	return nil, "", errors.New("credential store: not found")
+	password, err := s.decryptPassword(record, credentialBinding(record))
+	if err != nil {
+		return nil, "", err
+	}
+	return record, password, nil
 }
 
 // AcquireCredential decrypts one credential into a short-lived lease. The
 // encrypted record remains the only persisted representation.
 func (s *CredentialStore) AcquireCredential(profileName, domain string) (*CredentialLease, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, r := range s.records {
-		if r.ProfileName != profileName || r.Domain != domain {
-			continue
-		}
-		password, err := s.decryptPassword(r.Password, r.Nonce)
-		if err != nil {
-			return nil, err
-		}
-		return &CredentialLease{record: *r, password: []byte(password)}, nil
+	record, password, err := s.GetCredential(profileName, domain)
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("credential store: not found")
+	return &CredentialLease{record: *record, password: []byte(password)}, nil
 }
 
 // ListCredentials returns password-less summaries, optionally filtered by
 // profile (API: NO password).
-func (s *CredentialStore) ListCredentials(profileName string) []CredentialSummary {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]CredentialSummary, 0, len(s.records))
-	for _, r := range s.records {
-		if profileName != "" && r.ProfileName != profileName {
-			continue
+func (s *CredentialStore) ListCredentials(profileName string) ([]CredentialSummary, error) {
+	out := []CredentialSummary{}
+	err := s.locked(func() error {
+		for _, r := range s.records {
+			if profileName != "" && r.ProfileName != profileName {
+				continue
+			}
+			out = append(out, CredentialSummary{
+				ID:          r.ID,
+				ProfileName: r.ProfileName,
+				Domain:      r.Domain,
+				Username:    r.Username,
+				CreatedAt:   r.CreatedAt,
+				LastUsedAt:  r.LastUsedAt,
+				LastLoginOK: r.LastLoginOK,
+			})
 		}
-		out = append(out, CredentialSummary{
-			ID:          r.ID,
-			ProfileName: r.ProfileName,
-			Domain:      r.Domain,
-			Username:    r.Username,
-			CreatedAt:   r.CreatedAt,
-			LastUsedAt:  r.LastUsedAt,
-			LastLoginOK: r.LastLoginOK,
-		})
-	}
+		return nil
+	})
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	return out, err
 }
 
 // DeleteCredential removes a credential by ID (API).
 func (s *CredentialStore) DeleteCredential(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.records[id]; !ok {
-		return errors.New("credential store: not found")
-	}
-	record := s.records[id]
-	delete(s.records, id)
-	if err := s.save(); err != nil {
-		s.records[id] = record
-		return err
-	}
-	return nil
+	return s.locked(func() error {
+		if _, ok := s.records[id]; !ok {
+			return errors.New("credential store: not found")
+		}
+		delete(s.records, id)
+		return s.save()
+	})
 }
 
 // UpdateLastUsed marks a credential as used at now, auto on login success
 // (API).
 func (s *CredentialStore) UpdateLastUsed(id string, loginOK bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.records[id]
-	if !ok {
-		return errors.New("credential store: not found")
-	}
-	previousTime, previousOK := r.LastUsedAt, r.LastLoginOK
-	r.LastUsedAt = time.Now().UTC()
-	r.LastLoginOK = loginOK
-	if err := s.save(); err != nil {
-		r.LastUsedAt, r.LastLoginOK = previousTime, previousOK
-		return err
-	}
-	return nil
+	return s.locked(func() error {
+		r, ok := s.records[id]
+		if !ok {
+			return errors.New("credential store: not found")
+		}
+		r.LastUsedAt, r.LastLoginOK = time.Now().UTC(), loginOK
+		return s.save()
+	})
 }
 
 // DecryptPassword exposes the decrypted password for a record (used by
 // auto-login; never logged).
 func (s *CredentialStore) DecryptPassword(r *StoredCredential) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.decryptPassword(r.Password, r.Nonce)
+	return s.decryptPassword(r, credentialBinding(r))
 }

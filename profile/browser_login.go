@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,7 +21,23 @@ type BrowserLoginExecutor struct {
 	page      *bridge.Page
 	selectors LoginSelectors
 	forms     *formactions.FormIntentRuntime
+	// mfaSubmitted keeps a code field that is still visible after the code was sent
+	// from being taken for a new request.
+	mfaSubmitted bool
+	// submitted describes the page and cookies before the credential was sent, so
+	// that only what the login changed counts as its result.
+	submitted *loginBaseline
 }
+
+type loginBaseline struct {
+	document float64
+	cookies  map[string]string
+}
+
+// loginSettle bounds how long a submitted login may take to show its result.
+const loginSettle = 10 * time.Second
+
+const mfaFieldSelector = `input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[name*="2fa" i],input[name="code" i]`
 
 func NewBrowserLoginExecutor(page *bridge.Page, selectors LoginSelectors) (*BrowserLoginExecutor, error) {
 	if page == nil {
@@ -80,6 +97,15 @@ func (e *BrowserLoginExecutor) FillAndSubmit(ctx context.Context, record *Stored
 				{Name: "password", Selector: passwordSelector, Value: password},
 			},
 		}
+		baseline := &loginBaseline{}
+		if err := e.evaluate(ctx, `performance.timeOrigin`, &baseline.document); err != nil {
+			return err
+		}
+		var err error
+		if baseline.cookies, err = e.cookies(ctx); err != nil {
+			return err
+		}
+		e.submitted = baseline
 		if _, err := e.forms.Execute(ctx, intent); err != nil {
 			return fmt.Errorf("browser login executor: fill form intent: %w", err)
 		}
@@ -109,6 +135,7 @@ type credentialTarget struct {
 	Host         string   `json:"host"`
 	Hostname     string   `json:"hostname"`
 	FormFound    bool     `json:"form_found"`
+	Password     bool     `json:"password"`
 	ActionTarget []string `json:"action_targets"`
 }
 
@@ -117,15 +144,16 @@ type credentialTarget struct {
 var ErrCredentialTargetMismatch = errors.New("browser login executor: credential target does not match its domain")
 
 func (e *BrowserLoginExecutor) verifyCredentialTarget(ctx context.Context, domain, passwordSelector string) error {
-	return VerifyCredentialTarget(ctx, e.evaluate, domain, passwordSelector)
+	return VerifyCredentialTarget(ctx, e.evaluate, domain, passwordSelector, true)
 }
 
 // VerifyCredentialTarget checks, in the live page, that the field matched by
 // fieldSelector sits in a top-level document and form whose host, scheme and
 // every submission target belong to the credential domain. evaluate runs a
-// by-value expression in the page. Workflow credential inputs and the login
+// by-value expression in the page. A password goes only into a password field, because
+// other fields are readable in observations. Workflow credential inputs and the login
 // executor share this rule.
-func VerifyCredentialTarget(ctx context.Context, evaluate func(context.Context, string, any) error, domain, fieldSelector string) error {
+func VerifyCredentialTarget(ctx context.Context, evaluate func(context.Context, string, any) error, domain, fieldSelector string, password bool) error {
 	var target credentialTarget
 	expression := fmt.Sprintf(`(() => {
   const pass = document.querySelector(%s);
@@ -137,10 +165,13 @@ func VerifyCredentialTarget(ctx context.Context, evaluate func(context.Context, 
       targets.push(url.protocol + "//" + url.host);
     }
   }
-  return {top: window.top === window, protocol: location.protocol, host: location.host, hostname: location.hostname, form_found: !!form, action_targets: targets};
+  return {top: window.top === window, protocol: location.protocol, host: location.host, hostname: location.hostname, form_found: !!form, password: !!pass && pass.type === "password", action_targets: targets};
 })()`, jsString(fieldSelector))
 	if err := evaluate(ctx, expression, &target); err != nil {
 		return err
+	}
+	if password && !target.Password {
+		return ErrCredentialTargetMismatch
 	}
 	return credentialTargetAllowed(domain, target)
 }
@@ -181,14 +212,14 @@ func (e *BrowserLoginExecutor) Close() error {
 }
 
 func (e *BrowserLoginExecutor) MFAFieldVisible(ctx context.Context, _ *StoredCredential) (bool, error) {
-	selector := firstOr(e.selectors.MFAField, `input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[name*="code" i]`)
+	selector := firstOr(e.selectors.MFAField, mfaFieldSelector)
 	var visible bool
 	err := e.evaluate(ctx, fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`, jsString(selector)), &visible)
 	return visible, err
 }
 
 func (e *BrowserLoginExecutor) SubmitMFA(ctx context.Context, code string) error {
-	selector := firstOr(e.selectors.MFAField, `input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[name*="code" i]`)
+	selector := firstOr(e.selectors.MFAField, mfaFieldSelector)
 	var submitted bool
 	if err := e.evaluate(ctx, fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return false; el.value = %s; el.dispatchEvent(new Event("input", {bubbles:true})); el.dispatchEvent(new Event("change", {bubbles:true})); const form = el.form; if (form && typeof form.requestSubmit === "function") form.requestSubmit(); else if (form) form.submit(); return true; })()`, jsString(selector), jsString(code)), &submitted); err != nil {
 		return err
@@ -196,38 +227,22 @@ func (e *BrowserLoginExecutor) SubmitMFA(ctx context.Context, code string) error
 	if !submitted {
 		return errors.New("mfa field unavailable")
 	}
+	e.mfaSubmitted = true
 	return nil
 }
 
-func (e *BrowserLoginExecutor) VerifyAuthenticated(ctx context.Context, _ *StoredCredential) (AuthEvidence, error) {
-	var evidence AuthEvidence
+// VerifyAuthenticated reads whether the page shows a logged-in user. After a
+// submitted login it waits for the result and counts only cookies that the login
+// set for the page; a new page that asks for the password again or answers with an
+// error is a rejection.
+func (e *BrowserLoginExecutor) VerifyAuthenticated(ctx context.Context, record *StoredCredential) (AuthEvidence, error) {
+	settled := time.Now().Add(loginSettle)
 	for {
-		var state struct {
-			LoginForm bool     `json:"login_form"`
-			Signals   []string `json:"signals"`
-			URL       string   `json:"url"`
-		}
-		if err := e.evaluate(ctx, `(() => {
-  const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  const signals = [];
-  if (document.querySelector("a[href*='logout' i],button[data-testid*='logout' i], [aria-label*='account' i]")) signals.push("account_control");
-  if (document.querySelector("[data-testid*='profile' i],[aria-label*='profile' i]")) signals.push("profile_control");
-  return {login_form:visible(document.querySelector("input[type='password']")),signals:signals,url:location.href};
-})()`, &state); err != nil {
+		evidence, rejected, err := e.authenticationState(ctx, record)
+		if err != nil {
 			return evidence, err
 		}
-		evidence.LoginFormGone = !state.LoginForm
-		evidence.AuthenticatedSignals = append([]string(nil), state.Signals...)
-		if strings.Contains(strings.ToLower(state.URL), "login") || strings.Contains(strings.ToLower(state.URL), "signin") {
-			evidence.ProtectedURL = false
-		} else {
-			evidence.ProtectedURL = true
-		}
-		cookieNames, err := e.cookieNames(ctx)
-		if err == nil {
-			evidence.CookieNames = cookieNames
-		}
-		if evidence.Verified() {
+		if rejected || evidence.MFAPending || evidence.Verified() || (e.submitted != nil && time.Now().After(settled)) {
 			return evidence, nil
 		}
 		select {
@@ -238,22 +253,90 @@ func (e *BrowserLoginExecutor) VerifyAuthenticated(ctx context.Context, _ *Store
 	}
 }
 
-func (e *BrowserLoginExecutor) cookieNames(ctx context.Context) ([]string, error) {
-	var result struct {
-		Cookies []struct {
-			Name string `json:"name"`
-		} `json:"cookies"`
+func (e *BrowserLoginExecutor) authenticationState(ctx context.Context, record *StoredCredential) (evidence AuthEvidence, rejected bool, err error) {
+	var state struct {
+		Document  float64  `json:"document"`
+		Ready     bool     `json:"ready"`
+		Status    int      `json:"status"`
+		LoginForm bool     `json:"login_form"`
+		Success   bool     `json:"success"`
+		Signals   []string `json:"signals"`
+		URL       string   `json:"url"`
 	}
-	if err := e.page.Call(ctx, "Network.getAllCookies", nil, &result); err != nil {
-		return nil, err
+	if err := e.evaluate(ctx, fmt.Sprintf(`(() => {
+  const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const signals = [];
+  if (document.querySelector("a[href*='logout' i],button[data-testid*='logout' i], [aria-label*='account' i]")) signals.push("account_control");
+  if (document.querySelector("[data-testid*='profile' i],[aria-label*='profile' i]")) signals.push("profile_control");
+  const check = %s;
+  const navigation = performance.getEntriesByType("navigation")[0];
+  return {document:performance.timeOrigin,ready:document.readyState === "complete",status:(navigation && navigation.responseStatus) || 0,login_form:visible(document.querySelector("input[type='password']")),success:!!check && visible(document.querySelector(check)),signals:signals,url:location.href};
+})()`, jsString(strings.TrimSpace(e.selectors.SuccessCheck))), &state); err != nil {
+		return evidence, false, err
 	}
-	names := make([]string, 0, len(result.Cookies))
-	for _, cookie := range result.Cookies {
-		if cookie.Name != "" {
-			names = append(names, cookie.Name)
+	evidence.LoginFormGone = !state.LoginForm
+	evidence.AuthenticatedSignals = append([]string(nil), state.Signals...)
+	address := strings.ToLower(state.URL)
+	evidence.ProtectedURL = !strings.Contains(address, "login") && !strings.Contains(address, "signin")
+	if strings.TrimSpace(e.selectors.SuccessCheck) != "" {
+		// The configured check decides alone.
+		evidence.AuthenticatedSignals = nil
+		if state.Success {
+			evidence.AuthenticatedSignals = []string{"success_check"}
+		}
+	} else {
+		cookies, err := e.cookies(ctx)
+		if err != nil {
+			return evidence, false, err
+		}
+		for cookie, value := range cookies {
+			if e.submitted == nil || e.submitted.cookies[cookie] != value {
+				evidence.CookieNames = append(evidence.CookieNames, strings.SplitN(cookie, "\x00", 2)[0])
+			}
+		}
+		sort.Strings(evidence.CookieNames)
+	}
+	if e.submitted == nil {
+		return evidence, false, nil
+	}
+	replaced := state.Document != e.submitted.document
+	if !state.Ready || (replaced && state.Status >= 400) {
+		evidence.AuthenticatedSignals, evidence.CookieNames = nil, nil
+	}
+	if state.Ready && record != nil && evidence.LoginFormGone && len(evidence.AuthenticatedSignals) == 0 {
+		asked, err := e.MFAFieldVisible(ctx, record)
+		if err != nil {
+			return evidence, false, err
+		}
+		evidence.MFAPending = asked && !e.mfaSubmitted
+		if asked {
+			evidence.CookieNames = nil
 		}
 	}
-	return names, nil
+	return evidence, state.Ready && replaced && (state.LoginForm || state.Status >= 400), nil
+}
+
+// cookies returns the values of the cookies that the current page receives, keyed by
+// name, domain and path.
+func (e *BrowserLoginExecutor) cookies(ctx context.Context) (map[string]string, error) {
+	var result struct {
+		Cookies []struct {
+			Name   string `json:"name"`
+			Value  string `json:"value"`
+			Domain string `json:"domain"`
+			Path   string `json:"path"`
+		} `json:"cookies"`
+	}
+	if err := e.page.Call(ctx, "Network.getCookies", nil, &result); err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(result.Cookies))
+	for _, cookie := range result.Cookies {
+		if cookie.Name != "" {
+			values[cookie.Name+"\x00"+cookie.Domain+"\x00"+cookie.Path] = cookie.Value
+		}
+	}
+	return values, nil
 }
 
 func (e *BrowserLoginExecutor) evaluate(ctx context.Context, expression string, output any) error {

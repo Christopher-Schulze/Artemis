@@ -128,13 +128,13 @@ func TestCredentialStoreMutationsRollBackOnPersistFailure(t *testing.T) {
 	if _, err := store.StoreCredential("profile", "other.example", "user", "secret", LoginSelectors{}); err == nil {
 		t.Fatal("store persistence failure was not reported")
 	}
-	if len(store.ListCredentials("profile")) != 1 {
+	if len(listCredentials(t, store, "profile")) != 1 {
 		t.Fatal("failed store remained visible")
 	}
 	if err := store.DeleteCredential(id); err == nil {
 		t.Fatal("delete persistence failure was not reported")
 	}
-	if len(store.ListCredentials("profile")) != 1 {
+	if len(listCredentials(t, store, "profile")) != 1 {
 		t.Fatal("failed delete lost the credential")
 	}
 	if err := store.UpdateLastUsed(id, true); err == nil {

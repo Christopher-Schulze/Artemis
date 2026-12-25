@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -55,11 +54,6 @@ func (s *Server) cmdWorkflowRun(ctx context.Context, client clientIdentity, req 
 	session, response := s.ownedSession(client.id, params.SessionID)
 	if response != nil {
 		return sessionError(req, response)
-	}
-	for _, input := range params.Inputs {
-		if input.Credential != nil && !params.Shadow {
-			return errResp(req.ID, string(ErrCapabilityUnavailable), errors.New("sensitive workflow inputs need a host credential store; run them through the library API").Error())
-		}
 	}
 	options := artemis.WorkflowRunOptions{Shadow: params.Shadow}
 	if params.RunID != "" {

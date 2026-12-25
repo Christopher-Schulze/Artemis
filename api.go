@@ -12,6 +12,7 @@ import (
 	"github.com/Christopher-Schulze/Artemis/engine"
 	"github.com/Christopher-Schulze/Artemis/network"
 	browserprocess "github.com/Christopher-Schulze/Artemis/process"
+	"github.com/Christopher-Schulze/Artemis/profile"
 	"github.com/Christopher-Schulze/Artemis/renderless"
 	artemisrouter "github.com/Christopher-Schulze/Artemis/router"
 	"github.com/Christopher-Schulze/Artemis/security"
@@ -40,6 +41,10 @@ type Agent struct {
 	sessionSeq             uint64
 	lifecycleGeneration    uint64
 	profileSessionOpenings int
+	// credentials serves the sessions of named profiles; credentialTrace records
+	// every decision to use one.
+	credentials     *profile.CredentialStore
+	credentialTrace CredentialTrace
 	// profileSessionPublicationMu makes the profile publish event atomic with Stop's boundary.
 	profileSessionPublicationMu sync.Mutex
 	chromiumActions             ChromiumActions

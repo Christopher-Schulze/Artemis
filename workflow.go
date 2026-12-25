@@ -91,7 +91,9 @@ type CredentialRef struct {
 // WorkflowRunOptions control one run. Journal, when set, is the durable
 // step journal path; an existing journal resumes the run.
 type WorkflowRunOptions struct {
-	Shadow      bool                     `json:"shadow,omitempty"`
+	Shadow bool `json:"shadow,omitempty"`
+	// Credentials overrides the agent's store. Without it a run may use only the
+	// credentials of the session's own profile.
 	Credentials *profile.CredentialStore `json:"-"`
 	Journal     string                   `json:"-"`
 }
@@ -266,8 +268,12 @@ func (s *Session) RunWorkflow(ctx context.Context, pageID string, def WorkflowDe
 	if err := ValidateWorkflow(def, inputs); err != nil {
 		return result, newTaskError(TaskErrorInvalidInput, "workflow", err)
 	}
-	if !options.Shadow && options.Credentials == nil && hasSensitiveParam(def) {
-		return result, newTaskError(TaskErrorCapabilityUnavailable, "workflow", errors.New("credential store required for sensitive inputs"))
+	if !options.Shadow && options.Credentials == nil {
+		store, taskErr := s.workflowCredentials(def, inputs)
+		if taskErr != nil {
+			return result, taskErr
+		}
+		options.Credentials = store
 	}
 	for _, origin := range def.Origins {
 		for _, step := range def.Steps {
@@ -420,7 +426,7 @@ func (s *Session) runWorkflowSteps(ctx context.Context, pageID string, def Workf
 				return result, classifyTaskError("workflow_journal", err)
 			}
 		}
-		outcome, err := s.dispatchWorkflowStep(ctx, pageID, epoch, target, step, inputs, options.Credentials)
+		outcome, err := s.dispatchWorkflowStep(ctx, pageID, epoch, target, step, inputs, def.Name, options.Credentials)
 		receipt.Effect = outcome.Evidence.Effect
 		if err != nil || !outcome.Success {
 			receipt.Status, receipt.Failure = WorkflowStepFailed, string(outcome.Failure)
@@ -523,9 +529,39 @@ func resolveWorkflowTarget(nodes []bridgeobserve.Node, target *WorkflowTarget) (
 	}
 }
 
+func workflowCredentialScope(name string, reference CredentialRef) profile.BrowserSessionScope {
+	return profile.BrowserSessionScope{
+		ProfileRef: reference.Profile, Domain: reference.Domain, PurposeRef: "workflow:" + name,
+		OperationClass: profile.OperationFillForm, AuthorityRef: profile.AuthorityApprovedPlan,
+	}
+}
+
+// workflowCredentials returns the agent's store for a run that needs credentials.
+// Such a run may name only the profile of its session.
+func (s *Session) workflowCredentials(def WorkflowDefinition, inputs map[string]WorkflowInput) (*profile.CredentialStore, *TaskError) {
+	needed := hasSensitiveParam(def)
+	for _, input := range inputs {
+		if input.Credential == nil {
+			continue
+		}
+		needed = true
+		if s.profileID == "" || input.Credential.Profile != s.profileID {
+			return nil, newTaskError(TaskErrorPolicyDenied, "workflow", s.refuseCredential(workflowCredentialScope(def.Name, *input.Credential), errors.New("a run may use only credentials of the profile of its session")))
+		}
+	}
+	if !needed {
+		return nil, nil
+	}
+	store, _ := s.owner.credentialAuthority()
+	if store == nil {
+		return nil, newTaskError(TaskErrorCapabilityUnavailable, "workflow", errors.New("credential store required for sensitive inputs"))
+	}
+	return store, nil
+}
+
 // dispatchWorkflowStep builds the canonical action and runs it. Credential
 // values exist only inside the lease callback.
-func (s *Session) dispatchWorkflowStep(ctx context.Context, pageID string, epoch uint64, target bridgeobserve.Node, step WorkflowStep, inputs map[string]WorkflowInput, store *profile.CredentialStore) (actions.Outcome, error) {
+func (s *Session) dispatchWorkflowStep(ctx context.Context, pageID string, epoch uint64, target bridgeobserve.Node, step WorkflowStep, inputs map[string]WorkflowInput, purpose string, store *profile.CredentialStore) (actions.Outcome, error) {
 	request := actions.Request{Kind: step.Action, Ref: target.Ref, URL: step.URL, Key: step.Key}
 	if target.Ref == "" {
 		epoch = 0
@@ -550,17 +586,26 @@ func (s *Session) dispatchWorkflowStep(ctx context.Context, pageID string, epoch
 		return outcome, taskErrorOrNil(taskErr)
 	}
 	reference := input.Credential
-	if err := s.verifyWorkflowCredentialTarget(ctx, pageID, target, reference.Domain); err != nil {
+	scope := workflowCredentialScope(purpose, *reference)
+	if err := s.verifyWorkflowCredentialTarget(ctx, pageID, target, *reference); err != nil {
+		return actions.Outcome{Failure: actions.FailurePolicy}, s.refuseCredential(scope, err)
+	}
+	authorize, err := s.credentialEffect(ctx, pageID, scope)
+	if err != nil {
 		return actions.Outcome{Failure: actions.FailurePolicy}, err
 	}
 	lease, err := store.AcquireCredential(reference.Profile, reference.Domain)
 	if err != nil {
-		return actions.Outcome{Failure: actions.FailurePolicy}, fmt.Errorf("credential %s/%s: %w", reference.Profile, reference.Domain, err)
+		return actions.Outcome{Failure: actions.FailurePolicy}, s.refuseCredential(scope, fmt.Errorf("credential %s/%s: %w", reference.Profile, reference.Domain, err))
 	}
 	defer lease.Close()
 	var outcome actions.Outcome
 	var taskErr *TaskError
 	dispatch := func(secret string) error {
+		if err := authorize(ctx); err != nil {
+			outcome.Failure = actions.FailurePolicy
+			return err
+		}
 		request.Text = secret
 		outcome, taskErr = s.ActChromiumPage(ctx, pageID, epoch, request)
 		request.Text = ""
@@ -642,7 +687,7 @@ func (s *Session) verifyWorkflowOutcome(ctx context.Context, pageID string, outc
 // verifyWorkflowCredentialTarget applies the login credential rule to the
 // workflow field: same host, secure scheme, top-level document and
 // same-origin form targets.
-func (s *Session) verifyWorkflowCredentialTarget(ctx context.Context, pageID string, field bridgeobserve.Node, domain string) error {
+func (s *Session) verifyWorkflowCredentialTarget(ctx context.Context, pageID string, field bridgeobserve.Node, reference CredentialRef) error {
 	selector := ""
 	switch {
 	case field.Attributes["id"] != "":
@@ -675,5 +720,5 @@ func (s *Session) verifyWorkflowCredentialTarget(ctx context.Context, pageID str
 		}
 		return json.Unmarshal(result.Result.Value, output)
 	}
-	return profile.VerifyCredentialTarget(ctx, evaluate, domain, selector)
+	return profile.VerifyCredentialTarget(ctx, evaluate, reference.Domain, selector, reference.Field == "password")
 }

@@ -470,6 +470,8 @@ func (s *Server) dispatch(ctx, connCtx context.Context, c *websocket.Conn, clien
 		return s.cmdAdBlockWhitelist(req)
 	case string(CmdWorkflowRecord):
 		return s.cmdWorkflowRecord(ctx, client, req)
+	case string(CmdSessionLogin):
+		return s.cmdSessionLogin(ctx, client, req)
 	case string(CmdWorkflowRun):
 		return s.cmdWorkflowRun(ctx, client, req)
 	case string(CmdChromiumVisual):
@@ -776,6 +778,22 @@ func (s *Server) cmdSessionNew(ctx context.Context, client clientIdentity, req *
 	}
 	s.trackSession(session.SessionID(), client.id)
 	return okResp(req.ID, SessionNewResult{SessionID: session.SessionID(), OwnerUserRef: session.UserID()})
+}
+
+func (s *Server) cmdSessionLogin(ctx context.Context, client clientIdentity, req *Request) *Response {
+	var params SessionLoginParams
+	if err := DecodeParams(req, &params); err != nil {
+		return errResp(req.ID, string(ErrBadParams), err.Error())
+	}
+	session, response := s.ownedSession(client.id, params.SessionID)
+	if response != nil {
+		return sessionError(req, response)
+	}
+	outcome, taskErr := session.Login(ctx, params.PageID, params.Domain, params.Purpose)
+	if taskErr != nil {
+		return s.taskErrorResponse(req, taskErr, ErrExecutionFailed)
+	}
+	return s.pageResp(ctx, req, session, params.PageID, "session.login", outcome)
 }
 
 func (s *Server) cmdSessionClose(client clientIdentity, req *Request) *Response {

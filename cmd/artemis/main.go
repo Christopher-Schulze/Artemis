@@ -68,6 +68,8 @@ func main() {
 		os.Exit(cmdSession(os.Args[2:]))
 	case "profile":
 		os.Exit(cmdProfile(os.Args[2:]))
+	case "credentials":
+		os.Exit(cmdCredentials(os.Args[2:]))
 	case "doctor":
 		os.Exit(cmdDoctor(os.Args[2:]))
 	case "playwright":
@@ -106,6 +108,7 @@ Commands:
   act        execute one typed Chromium action and emit evidence as JSON
   session    open, list and close sessions held by the steering server
   profile    manage browser profiles
+  credentials  store, list and delete the logins of named profiles
   doctor     diagnose the environment and runtime readiness
   playwright report or install the signed Playwright lane artifact
   trace      fetch a URL and emit a trace of lifecycle events

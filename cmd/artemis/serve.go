@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Christopher-Schulze/Artemis"
+	artemis "github.com/Christopher-Schulze/Artemis"
 	"github.com/Christopher-Schulze/Artemis/network"
 	browserprocess "github.com/Christopher-Schulze/Artemis/process"
 	"github.com/Christopher-Schulze/Artemis/profile"
@@ -34,6 +34,7 @@ func cmdServe(args []string) (exitCode int) {
 	clientRate := fs.Int("client-rate", 120, "normalized-client request rate limit (requests per minute)")
 	clientBurst := fs.Int("client-burst", 10, "normalized-client rate limit burst")
 	profileRoot := fs.String("profile-root", "", "profile runtime root owned by this server; empty disables named profiles")
+	devKeyFile := fs.String("dev-key-file", "", "development only: keep the credential master key in this private file instead of the system secret store")
 	obeyRobots := fs.Bool("obey-robots", false, "consult robots.txt before fetching")
 	blockPriv := fs.Bool("block-private-ips", true, "refuse to fetch private/loopback IPs")
 	chromium := fs.Bool("chromium", true, "enable lazy session-owned Chromium control")
@@ -125,6 +126,17 @@ Flags:
 		}
 		cfg.Chromium = &browserprocess.LaunchConfig{BinaryPath: *binary, Headless: true, Sandbox: sandboxPolicy, PolicyDecisionSink: policySink, ResourceSink: resourceSink, ResourceBudget: budget}
 	}
+	var credentials *profile.CredentialStore
+	if *profileRoot != "" {
+		// Named profiles hold logins, so they need an approved key before anything runs.
+		keyCtx, cancelKey := signalContext()
+		credentials, err = openCredentialStore(keyCtx, *profileRoot, *devKeyFile)
+		cancelKey()
+		if err != nil {
+			errf("serve credentials: %v", err)
+			return 1
+		}
+	}
 	agent, err := artemis.NewAgent(cfg)
 	if err != nil {
 		errf("init agent: %v", err)
@@ -138,6 +150,12 @@ Flags:
 			return 1
 		}
 		agent.SetProfileRuntime(manager)
+		trace, err := credentialTrace(diagnosticConfig)
+		if err != nil {
+			errf("serve credentials: %v", err)
+			return 1
+		}
+		agent.SetCredentialStore(credentials, trace)
 	}
 
 	ctx, cancel := signalContext()

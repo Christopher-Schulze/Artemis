@@ -111,11 +111,11 @@ func TestCredentialStore_ListCredentials_NoPasswordLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := s.ListCredentials("")
+	all := listCredentials(t, s, "")
 	if len(all) != 3 {
 		t.Fatalf("expected 3, got %d", len(all))
 	}
-	prof1 := s.ListCredentials("prof1")
+	prof1 := listCredentials(t, s, "prof1")
 	if len(prof1) != 2 {
 		t.Fatalf("expected 2 for prof1, got %d", len(prof1))
 	}
@@ -239,4 +239,13 @@ func TestCredentialStore_DecryptPassword(t *testing.T) {
 	if pw != "secret" {
 		t.Fatalf("got %q", pw)
 	}
+}
+
+func listCredentials(t *testing.T, store *CredentialStore, profileName string) []CredentialSummary {
+	t.Helper()
+	list, err := store.ListCredentials(profileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
 }

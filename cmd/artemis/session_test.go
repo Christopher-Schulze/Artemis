@@ -23,7 +23,7 @@ import (
 
 func TestServeProcessOwnsProfileUntilShutdown(t *testing.T) {
 	if port := os.Getenv("ARTEMIS_TEST_PROFILE_SERVE_PORT"); port != "" {
-		os.Exit(cmdServe([]string{"--port", port, "--token", "profile-process-test", "--chromium=false", "--profile-root", os.Getenv("ARTEMIS_TEST_PROFILE_SERVE_ROOT")}))
+		os.Exit(cmdServe([]string{"--port", port, "--token", "profile-process-test", "--chromium=false", "--profile-root", os.Getenv("ARTEMIS_TEST_PROFILE_SERVE_ROOT"), "--dev-key-file", filepath.Join(os.Getenv("ARTEMIS_TEST_PROFILE_SERVE_ROOT"), "dev.key")}))
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

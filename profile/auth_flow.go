@@ -69,10 +69,12 @@ type AuthEvidence struct {
 	CookieNames          []string `json:"cookie_names,omitempty"`
 	ProtectedURL         bool     `json:"protected_url"`
 	CallerAssertion      bool     `json:"caller_assertion"`
+	// MFAPending is set while the page asks for a second factor.
+	MFAPending bool `json:"mfa_pending,omitempty"`
 }
 
 func (e AuthEvidence) Verified() bool {
-	if !e.LoginFormGone {
+	if !e.LoginFormGone || e.MFAPending {
 		return false
 	}
 	return len(e.AuthenticatedSignals) > 0 || len(e.CookieNames) > 0 || e.CallerAssertion
@@ -108,6 +110,9 @@ type Authenticator struct {
 	Executor SecureLoginExecutor
 	Handoff  MFAHandoff
 	Policy   AuthenticationPolicy
+	// Authorize runs while the password is unlocked, directly before it goes to the
+	// page. An error refuses the fill.
+	Authorize func(context.Context) error
 }
 
 func (a *Authenticator) Authenticate(ctx context.Context, request AuthenticationRequest) (AuthenticationOutcome, error) {
@@ -180,7 +185,16 @@ func (a *Authenticator) Authenticate(ctx context.Context, request Authentication
 	} else if mfa {
 		return a.mfaOutcome(operationCtx, request, record)
 	}
-	ok, err := a.Executor.FillAndSubmit(operationCtx, record, lease.WithPassword)
+	ok, err := a.Executor.FillAndSubmit(operationCtx, record, func(fill func(string) error) error {
+		return lease.WithPassword(func(password string) error {
+			if a.Authorize != nil {
+				if err := a.Authorize(operationCtx); err != nil {
+					return err
+				}
+			}
+			return fill(password)
+		})
+	})
 	if err != nil || !ok {
 		_ = a.Store.UpdateLastUsed(record.ID, false)
 		if err != nil {
@@ -192,6 +206,9 @@ func (a *Authenticator) Authenticate(ctx context.Context, request Authentication
 	if err != nil {
 		_ = a.Store.UpdateLastUsed(record.ID, false)
 		return AuthenticationOutcome{Status: AuthStatusFailed, Reason: "verification_error", ProfileName: request.ProfileName, Domain: request.Domain, CredentialID: record.ID}, safeAuthError(err)
+	}
+	if evidence.MFAPending {
+		return a.mfaOutcome(operationCtx, request, record)
 	}
 	if !evidence.Verified() {
 		_ = a.Store.UpdateLastUsed(record.ID, false)
