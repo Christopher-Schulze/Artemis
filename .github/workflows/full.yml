@@ -13,6 +13,8 @@ jobs:
     name: Linux - Vet + Staticcheck + Race + Bench
     runs-on: ubuntu-latest
     env:
+      GOMAXPROCS: "2"
+      GOFLAGS: "-p=1"
       CC: clang-21
       CXX: clang++-21
       CGO_CXXFLAGS: -nostdinc++

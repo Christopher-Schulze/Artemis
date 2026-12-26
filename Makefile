@@ -1,10 +1,14 @@
 .PHONY: build run test test-race test-security-gates vet static full fmt tidy clean bench snapshot snapshot-check
 
+.NOTPARALLEL:
+override GOMAXPROCS := $(if $(filter 1,$(GOMAXPROCS)),1,2)
+export GOMAXPROCS
+
 BINARY        := artemis
 CMD           := ./cmd/artemis
 SNAPSHOT_TOOL := ./cmd/artemis-snapshot
 SNAPSHOT_BIN  := js/snapshot.bin
-PKGS          := $(shell go list ./... 2>/dev/null | grep -v '/research/')
+PKGS          := ./...
 SECURITY_GATE_PKGS := ./network ./bridge ./engine ./download ./process
 
 # snapshot regenerates the V8 startup snapshot and its provenance manifest.
@@ -19,7 +23,7 @@ snapshot-check:
 	go run $(SNAPSHOT_TOOL) --check
 
 build:
-	go build -o $(BINARY) $(CMD)
+	go build -p=1 -o $(BINARY) $(CMD)
 
 run:
 	go run $(CMD)
@@ -27,18 +31,18 @@ run:
 # test is the default check: tests without vet. vet, static, test-race and
 # full (all of them) are separate manual checks.
 test:
-	go test -vet=off $(PKGS)
+	go test -p=1 -vet=off $(PKGS)
 
 test-race:
-	go test -race -vet=off $(PKGS)
+	go test -p=1 -race -vet=off $(PKGS)
 
 test-security-gates:
-	go test -race -count=1 -timeout=300s -run='^TestSecurityGate' $(SECURITY_GATE_PKGS)
-	go test -run='^$$' -fuzz='^FuzzSecurityGatePolicyURL$$' -fuzztime=10s ./network
-	go test -run='^$$' -fuzz='^FuzzSecurityGatePolicyValidation$$' -fuzztime=10s ./network
+	go test -p=1 -race -count=1 -timeout=300s -run='^TestSecurityGate' $(SECURITY_GATE_PKGS)
+	go test -p=1 -run='^$$' -fuzz='^FuzzSecurityGatePolicyURL$$' -fuzztime=10s ./network
+	go test -p=1 -run='^$$' -fuzz='^FuzzSecurityGatePolicyValidation$$' -fuzztime=10s ./network
 
 bench:
-	go test -bench=. -benchmem -run='^$$' $(PKGS)
+	go test -p=1 -bench=. -benchmem -run='^$$' $(PKGS)
 
 vet:
 	go vet $(PKGS)
@@ -57,4 +61,3 @@ tidy:
 clean:
 	rm -f $(BINARY)
 	rm -rf bin dist
-	go clean -cache -testcache

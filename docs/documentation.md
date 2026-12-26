@@ -148,8 +148,10 @@ make snapshot-check # regenerate in memory and verify committed snapshot assets
 make vet         # static analysis
 make fmt         # gofmt -s -w
 make tidy        # go mod tidy
-make clean       # remove ./artemis, bin/, dist/, and Go build/test caches
+make clean       # remove ./artemis, bin/ and dist/, preserving shared Go caches
 ```
+
+Make runs targets serially with up to two Go scheduler slots and retains an inherited `GOMAXPROCS=1`. Build and test recipes use one package slot. Both Linux workflows use `GOMAXPROCS=2` and `GOFLAGS=-p=1`.
 
 The V8 startup snapshot (`js/snapshot.bin`) and its provenance manifest
 (`js/snapshot_manifest.json`) are checked into the repo and embedded via
