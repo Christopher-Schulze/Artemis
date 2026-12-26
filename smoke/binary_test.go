@@ -2,14 +2,64 @@ package smoke
 
 import (
 	"errors"
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
+// The executable is read-only for the lifetime of this test process.
+var smokeBuild struct {
+	once sync.Once
+	dir  string
+	path string
+	err  error
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if smokeBuild.dir != "" {
+		if err := os.RemoveAll(smokeBuild.dir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func buildRealSmokeArtemis(t *testing.T) string {
+	t.Helper()
+	smokeBuild.once.Do(func() {
+		dir, err := os.MkdirTemp("", "artemis-smoke-test-build-*")
+		if err != nil {
+			smokeBuild.err = err
+			return
+		}
+		smokeBuild.dir = dir
+		smokeBuild.path = filepath.Join(dir, "artemis")
+		command := newSmokeCommand(t.Context(), "go", "build", "-p=1", "-buildvcs=false", "-ldflags=-s -w", "-o", smokeBuild.path, "../cmd/artemis")
+		if os.Getenv("GOMAXPROCS") != "1" {
+			command.Env = append(os.Environ(), "GOMAXPROCS=2")
+		}
+		if output, err := command.CombinedOutput(); err != nil {
+			smokeBuild.err = fmt.Errorf("build actual Artemis: %w: %s", err, output)
+			return
+		}
+		smokeBuild.err = os.Chmod(smokeBuild.path, 0o500)
+	})
+	if smokeBuild.err != nil {
+		t.Fatal(smokeBuild.err)
+	}
+	return smokeBuild.path
+}
+
 func TestSmokeBinarySnapshotAndMutationAdmission(t *testing.T) {
-	binary := buildRealSmokeArtemis(t)
+	shared := buildRealSmokeArtemis(t)
+	binary := filepath.Join(t.TempDir(), "artemis")
+	if err := copySmokeBinary(shared, binary); err != nil {
+		t.Fatal(err)
+	}
 	runner := prepareEvidenceRunner(t, binary, t.TempDir())
 	ownedDirectory := runner.binaryDir
 	original := runner.binary
@@ -27,6 +77,9 @@ func TestSmokeBinarySnapshotAndMutationAdmission(t *testing.T) {
 	actual, _, err := hashSmokeBinary(binary)
 	if err != nil || actual == original.SHA256 {
 		t.Fatalf("test failed to change actual source bytes: %v", err)
+	}
+	if digest, _, err := hashSmokeBinary(buildRealSmokeArtemis(t)); err != nil || digest != original.SHA256 {
+		t.Fatalf("caller mutation changed shared build: %v", err)
 	}
 	sf, _ := loadSmokeLifecycle(t)
 	sc, err := runner.RunAll(t.Context(), sf)
@@ -81,10 +134,10 @@ func TestSmokeBinaryRejectedInputsLeaveNoOwnedDirectory(t *testing.T) {
 }
 
 func TestSmokeBinaryUnavailableVCSCannotClaimKnownCleanBuild(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "artemis")
-	command := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-ldflags=-s -w", "-o", path, "../cmd/artemis")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("build actual binary without VCS metadata: %v %s", err, output)
+	path := buildRealSmokeArtemis(t)
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o500 || buildRealSmokeArtemis(t) != path {
+		t.Fatalf("expected the same read-only test build: %s %v", path, err)
 	}
 	runner := prepareEvidenceRunner(t, path, t.TempDir())
 	if runner.binary.CommitKnown || runner.binary.Commit != "" || runner.binary.ModifiedKnown || runner.binary.Modified || runner.binary.SHA256 == "" || runner.binary.Version == "" {

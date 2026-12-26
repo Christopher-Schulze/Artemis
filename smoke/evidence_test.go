@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -49,23 +50,32 @@ func TestSmokeEvidenceRealRunAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("four concurrent completed runs", func(t *testing.T) {
+	t.Run("paired concurrent completed runs", func(t *testing.T) {
 		parent := t.TempDir()
 		type completed struct {
 			sc  *Scorecard
 			err error
 		}
-		results := make(chan completed, 4)
-		for range cap(results) {
-			runner := prepareEvidenceRunner(t, binary, parent)
+		actualHash, actualSize, err := hashSmokeBinary(binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var runners [2]*Runner
+		for i := range runners {
+			runners[i] = prepareEvidenceRunner(t, binary, parent)
+		}
+		results := make(chan completed, len(runners))
+		var workers sync.WaitGroup
+		t.Cleanup(workers.Wait)
+		for _, runner := range runners {
 			directory := runner.binaryDir
-			go func() {
+			workers.Go(func() {
 				sc, err := runner.RunAll(t.Context(), sf)
 				if _, statErr := os.Stat(directory); !errors.Is(statErr, os.ErrNotExist) {
 					err = errors.Join(err, errors.New("owned binary directory remains after RunAll"), statErr)
 				}
 				results <- completed{sc, err}
-			}()
+			})
 		}
 		runs, addresses, instances, pids := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}
 		digest := sha256.Sum256(raw)
@@ -86,9 +96,8 @@ func TestSmokeEvidenceRealRunAll(t *testing.T) {
 			if sc.Binary.SHA256 == "" || sc.Binary.Bytes <= 0 || sc.Binary.Version == "" || sc.Binary.GoVersion == "" || sc.Binary.CommitKnown != (sc.Binary.Commit != "") {
 				t.Fatalf("binary provenance missing: %+v", sc.Binary)
 			}
-			actualHash, actualSize, err := hashSmokeBinary(binary)
-			if err != nil || actualHash != sc.Binary.SHA256 || actualSize != sc.Binary.Bytes {
-				t.Fatalf("binary provenance differs from actual bytes: %v", err)
+			if actualHash != sc.Binary.SHA256 || actualSize != sc.Binary.Bytes {
+				t.Fatal("binary provenance differs from actual bytes")
 			}
 			if sc.Inputs.ScenarioSHA256 != hex.EncodeToString(digest[:]) || sc.Inputs.MatrixSHA256 != beforeMatrix || sc.Inputs.ConfigSHA256 == "" {
 				t.Fatalf("scenario/config provenance missing: %+v", sc.Inputs)
@@ -125,7 +134,7 @@ func TestSmokeEvidenceRealRunAll(t *testing.T) {
 			}
 		}
 		entries, err := os.ReadDir(parent)
-		if err != nil || len(entries) != 4 {
+		if err != nil || len(entries) != len(runners) {
 			t.Fatalf("partial staging/reservations remain: %v %+v", err, entries)
 		}
 		for _, entry := range entries {

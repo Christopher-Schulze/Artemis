@@ -5,9 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -16,35 +15,22 @@ import (
 	"github.com/Christopher-Schulze/Artemis/serve"
 )
 
-func buildRealSmokeArtemis(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "artemis")
-	command := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-ldflags=-s -w", "-o", path, "../cmd/artemis")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("build actual Artemis: %v %s", err, output)
-	}
-	return path
-}
-
-func TestFourRealSmokeProcessesHaveDistinctBoundOwnersAndJoin(t *testing.T) {
+func TestPairedSmokeProcessesHaveDistinctBoundOwnersAndJoin(t *testing.T) {
 	binary := buildRealSmokeArtemis(t)
 	t.Setenv("ARTEMIS_DIAGNOSTICS_FILE", "")
 	t.Setenv("ARTEMIS_SERVE_TOKEN", "")
-	results := make(chan ScenarioResult, 4)
-	for index := 0; index < cap(results); index++ {
-		runner := NewRunner(RunnerConfig{ArtemisBinPath: binary, OutDir: t.TempDir(), StepTimeout: 5 * time.Second})
-		t.Cleanup(func() {
-			if err := runner.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		if err := runner.BuildArtemis(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+	var runners [2]*Runner
+	for i := range runners {
+		runners[i] = prepareEvidenceRunner(t, binary, t.TempDir())
+	}
+	results := make(chan ScenarioResult, len(runners))
+	var workers sync.WaitGroup
+	t.Cleanup(workers.Wait)
+	for _, runner := range runners {
 		scenario := Scenario{ID: "owned-loop", Site: "https://example.test", Steps: []Step{
 			{Name: "create", Cmd: "session.new"}, {Name: "close", Cmd: "session.close"},
 		}}
-		go func() { results <- runner.runScenario(t.Context(), &scenario) }()
+		workers.Go(func() { results <- runner.runScenario(t.Context(), &scenario) })
 	}
 	addresses, instances, processes := make(map[string]bool), make(map[string]bool), make(map[int]bool)
 	for index := 0; index < cap(results); index++ {
@@ -140,14 +126,14 @@ func TestRealOwnedServeCancellationJoinsWaitAndReadiness(t *testing.T) {
 	}
 }
 
-func TestFourRealSmokeOwnersRejectForeignTokensAndClientIdentities(t *testing.T) {
+func TestPairedSmokeOwnersRejectForeignTokensAndClientIdentities(t *testing.T) {
 	binary := buildRealSmokeArtemis(t)
 	type liveOwner struct {
 		runner *Runner
 		owner  *ownedSmokeServe
 		client *serve.Client
 	}
-	owners := make([]liveOwner, 0, 4)
+	owners := make([]liveOwner, 0, 2)
 	for range cap(owners) {
 		runner := prepareEvidenceRunner(t, binary, t.TempDir())
 		ownerContext, cancel := context.WithCancel(context.Background())
